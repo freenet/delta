@@ -15,6 +15,7 @@ use freenet_stdlib::client_api::DelegateRequest as StdlibDelegateRequest;
 use freenet_stdlib::prelude::*;
 use std::collections::BTreeMap;
 
+use super::delegate_migration::PredecessorCapabilities;
 use crate::state;
 
 /// Site delegate WASM.
@@ -426,6 +427,124 @@ fn is_newest_legacy_delegate(responding_key: &DelegateKey) -> bool {
     let key_matches = responding_key.bytes() == newest_key.as_slice();
     let hash_matches = **responding_key.code_hash() == *newest_hash;
     key_matches && hash_matches
+}
+
+/// Whether a legacy delegate with `capabilities` can deserialize `request`.
+///
+/// A request an old WASM cannot deserialize does not come back as data: the
+/// delegate fails (`unknown variant ...`), the node logs it at ERROR and
+/// reports a client-API error the UI drops. So sending it recovers nothing and
+/// costs the gateway a delegate execution plus an ERROR line on every page
+/// load (freenet/delta#112). [`PredecessorCapabilities`] is the per-generation
+/// table, established from the WASM blobs themselves.
+///
+/// Every variant is listed so a new request forces a decision here. Writes and
+/// signing requests are never sent to a legacy delegate (see `signing_target`),
+/// so they are `false`.
+fn legacy_understands(
+    capabilities: PredecessorCapabilities,
+    request: &delta_core::DelegateRequest,
+) -> bool {
+    use delta_core::DelegateRequest as R;
+    match request {
+        R::GetPublicKey => true,
+        R::GetKnownSites => capabilities.known_sites,
+        R::GetSigningKey => capabilities.signing_key,
+        R::GetSiteState { .. } => capabilities.site_state,
+        R::GetSigningKeyForPrefix { .. } => capabilities.per_prefix_key,
+        R::StoreSigningKey { .. }
+        | R::SignPage { .. }
+        | R::SignPageDeletion { .. }
+        | R::SignConfig { .. }
+        | R::StoreKnownSites { .. }
+        | R::StoreSiteState { .. } => false,
+    }
+}
+
+/// The key of legacy generation `generation` (its index in `LEGACY_DELEGATES`).
+fn legacy_delegate_key(generation: usize) -> DelegateKey {
+    let (key_bytes, code_hash_bytes) = &LEGACY_DELEGATES[generation];
+    DelegateKey::new(*key_bytes, CodeHash::new(*code_hash_bytes))
+}
+
+/// The generation index of `key` in `LEGACY_DELEGATES`, or `None` when it is
+/// not a legacy delegate (the current one, or unknown).
+fn legacy_generation_of(key: &DelegateKey) -> Option<usize> {
+    LEGACY_DELEGATES
+        .iter()
+        .position(|(key_bytes, code_hash_bytes)| {
+            key.bytes() == key_bytes.as_slice() && **key.code_hash() == *code_hash_bytes
+        })
+}
+
+/// Whether `key` can deserialize `request`. A key that is not a known legacy
+/// generation is assumed capable: that keeps the pre-#112 behaviour for it, and
+/// a wrongly-assumed capability costs one failing request, while a
+/// wrongly-denied one would silently skip data.
+fn delegate_understands(key: &DelegateKey, request: &delta_core::DelegateRequest) -> bool {
+    match legacy_generation_of(key) {
+        Some(generation) => legacy_understands(
+            PredecessorCapabilities::of_generation(generation as u32),
+            request,
+        ),
+        None => true,
+    }
+}
+
+/// The legacy delegates, oldest first, that can deserialize `request`. Every
+/// legacy fan-out goes through this, so none sends a request a generation
+/// cannot decode.
+fn legacy_targets(request: &delta_core::DelegateRequest) -> Vec<DelegateKey> {
+    (0..LEGACY_DELEGATES.len())
+        .filter(|&generation| {
+            legacy_understands(
+                PredecessorCapabilities::of_generation(generation as u32),
+                request,
+            )
+        })
+        .map(legacy_delegate_key)
+        .collect()
+}
+
+/// The per-prefix `GetSiteState` follow-ups to send to `responding_key` after
+/// it answered `GetKnownSites` with `prefixes`. Empty when that delegate cannot
+/// deserialize `GetSiteState` (V3/V4 answer `GetKnownSites` but never stored a
+/// backup), so nothing is lost by not asking.
+fn site_state_follow_ups(
+    responding_key: &DelegateKey,
+    prefixes: &[String],
+) -> Vec<delta_core::DelegateRequest> {
+    prefixes
+        .iter()
+        .map(|prefix| delta_core::DelegateRequest::GetSiteState {
+            prefix: prefix.clone(),
+        })
+        .filter(|req| delegate_understands(responding_key, req))
+        .collect()
+}
+
+/// The legacy sweep's dispatch list: `(generation, delegate, request)`.
+///
+/// Generation-major, oldest first, in the fixed `GetPublicKey` /
+/// `GetKnownSites` / `GetSigningKey` order — the order is load-bearing, see the
+/// NOTE in [`fire_legacy_migration`]. Requests a generation cannot deserialize
+/// are left out.
+fn legacy_sweep_plan() -> Vec<(usize, DelegateKey, delta_core::DelegateRequest)> {
+    let requests = [
+        delta_core::DelegateRequest::GetPublicKey,
+        delta_core::DelegateRequest::GetKnownSites,
+        delta_core::DelegateRequest::GetSigningKey,
+    ];
+    let mut plan = Vec::new();
+    for generation in 0..LEGACY_DELEGATES.len() {
+        let capabilities = PredecessorCapabilities::of_generation(generation as u32);
+        for request in &requests {
+            if legacy_understands(capabilities, request) {
+                plan.push((generation, legacy_delegate_key(generation), request.clone()));
+            }
+        }
+    }
+    plan
 }
 
 /// How long to keep saying we are still looking after the current delegate has
@@ -857,10 +976,15 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             // tombstone-aware merge, so a newer network GET
                             // always dominates a stale backup regardless of
                             // arrival order.
-                            for prefix in &legacy_prefixes {
-                                let req = delta_core::DelegateRequest::GetSiteState {
-                                    prefix: prefix.clone(),
-                                };
+                            //
+                            // Only where this generation understands
+                            // GetSiteState (V5+): V3/V4 hold known sites but
+                            // had no state backups at all, so the request
+                            // could only fail (freenet/delta#112). Their sites'
+                            // state still comes from the network GETs that
+                            // restore_known_sites starts, and from
+                            // request_site_state_backup on every V5+ legacy.
+                            for req in site_state_follow_ups(&responding_key, &legacy_prefixes) {
                                 send_to_delegate_key(&req, responding_key.clone());
                             }
                         }
@@ -1402,8 +1526,9 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
 
 /// Attempt to migrate data from legacy delegate versions.
 /// Sends separate requests (GetPublicKey, GetKnownSites, GetSigningKey) to each
-/// legacy delegate. Old delegates that don't support all requests will error for
-/// those individually, which is fine -- we take whatever we can get.
+/// legacy delegate, skipping any request that generation's WASM cannot
+/// deserialize (see [`legacy_sweep_plan`]): such a request could only fail,
+/// and each failure is an ERROR line in the gateway log (freenet/delta#112).
 fn fire_legacy_migration() {
     if LEGACY_DELEGATES.is_empty() {
         return;
@@ -1418,13 +1543,6 @@ fn fire_legacy_migration() {
             LEGACY_DELEGATES.len()
         ));
 
-        // Send each request type separately so one failure doesn't kill the batch
-        let requests = [
-            delta_core::DelegateRequest::GetPublicKey,
-            delta_core::DelegateRequest::GetKnownSites,
-            delta_core::DelegateRequest::GetSigningKey,
-        ];
-
         // NOTE: the send order here is NOT cosmetic, despite looking it.
         // Every probe is dispatched concurrently, so reordering buys no
         // measurable time — but with an empty current delegate the FIRST
@@ -1435,38 +1553,33 @@ fn fire_legacy_migration() {
         // newest-first; that may well be an improvement (the newest generation
         // is the one the reconciliation rules already treat as authoritative),
         // but it is a change to stored data and belongs in its own change with
-        // its own tests, not smuggled in as a latency tweak.
-        for (i, (key_bytes, code_hash_bytes)) in LEGACY_DELEGATES.iter().enumerate() {
-            for req in &requests {
-                let legacy_code_hash = CodeHash::new(*code_hash_bytes);
-                let legacy_delegate_key = DelegateKey::new(*key_bytes, legacy_code_hash);
+        // its own tests, not smuggled in as a latency tweak. `legacy_sweep_plan`
+        // keeps the order (oldest generation first, fixed request order).
+        for (idx, legacy_delegate_key, req) in legacy_sweep_plan() {
+            let mut payload = Vec::new();
+            if into_writer(&req, &mut payload).is_err() {
+                continue;
+            }
 
-                let mut payload = Vec::new();
-                if into_writer(req, &mut payload).is_err() {
-                    continue;
-                }
+            let app_msg = ApplicationMessage::new(payload).processed(false);
+            let client_request =
+                ClientRequest::DelegateOp(StdlibDelegateRequest::ApplicationMessages {
+                    key: legacy_delegate_key,
+                    params: Parameters::from(Vec::<u8>::new()),
+                    inbound: vec![InboundDelegateMsg::ApplicationMessage(app_msg)],
+                });
 
-                let app_msg = ApplicationMessage::new(payload).processed(false);
-                let client_request =
-                    ClientRequest::DelegateOp(StdlibDelegateRequest::ApplicationMessages {
-                        key: legacy_delegate_key,
-                        params: Parameters::from(Vec::<u8>::new()),
-                        inbound: vec![InboundDelegateMsg::ApplicationMessage(app_msg)],
-                    });
-
-                let idx = i;
-                wasm_bindgen_futures::spawn_local(async move {
-                    let mut api = super::connection::WEB_API.write();
-                    if let Some(web_api) = api.as_mut() {
-                        match web_api.send(client_request).await {
-                            Ok(_) => log(&format!("Delta: legacy migration request #{idx} sent")),
-                            Err(_) => {
-                                // Expected if legacy delegate isn't installed on this node
-                            }
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut api = super::connection::WEB_API.write();
+                if let Some(web_api) = api.as_mut() {
+                    match web_api.send(client_request).await {
+                        Ok(_) => log(&format!("Delta: legacy migration request #{idx} sent")),
+                        Err(_) => {
+                            // Expected if legacy delegate isn't installed on this node
                         }
                     }
-                });
-            }
+                }
+            });
         }
     }
 }
@@ -1499,9 +1612,10 @@ fn per_prefix_key_migration_request(prefix: &str) -> delta_core::DelegateRequest
 ///     RELIABLE "current has the key" signal that replaced the old, unreliable
 ///     "populate from `is_owner`" optimism.
 ///   * LEGACY delegates — a V8+ delegate holding the key returns it so we
-///     migrate it forward. V6/V7 delegates predate `GetSigningKeyForPrefix`
-///     and can't answer it, so a key stranded ONLY in a V6/V7 delegate is not
-///     recovered here; that narrow cohort is deferred to freenet/delta#35 (a
+///     migrate it forward. V1–V7 delegates predate `GetSigningKeyForPrefix`
+///     and can't deserialize it, so they are not sent it (freenet/delta#112).
+///     A key stranded ONLY in a V6/V7 delegate is therefore not recovered
+///     here; that narrow cohort is deferred to freenet/delta#35 (a
 ///     properly-designed, no-broadcast recovery). We never route signing to a
 ///     legacy delegate — see `signing_target`.
 ///
@@ -1518,14 +1632,14 @@ fn migrate_per_prefix_signing_key(prefix: &str) {
         let request = per_prefix_key_migration_request(prefix);
         // Probe the current delegate (confirmation).
         send_delegate_request(&request);
-        // Probe every legacy delegate (V8+ recovery).
-        for (key_bytes, code_hash_bytes) in LEGACY_DELEGATES.iter() {
-            let legacy_delegate_key = DelegateKey::new(*key_bytes, CodeHash::new(*code_hash_bytes));
+        // Probe every legacy delegate that understands it (V8+ recovery).
+        let mut probed = 0;
+        for legacy_delegate_key in legacy_targets(&request) {
             send_to_delegate_key(&request, legacy_delegate_key);
+            probed += 1;
         }
         log(&format!(
-            "Delta: probing current + {} legacy delegate(s) for the per-site signing key of {prefix}",
-            LEGACY_DELEGATES.len()
+            "Delta: probing current + {probed} legacy delegate(s) for the per-site signing key of {prefix}"
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1555,14 +1669,13 @@ pub fn request_site_state_backup(prefix: &str) {
     };
     // Try the current delegate first.
     send_delegate_request(&request);
-    // Also try every legacy delegate -- the backup may be stranded under
-    // an old delegate key if the user upgraded without the state being
-    // migrated to the current delegate yet.
+    // Also try every legacy delegate that has site-state backups (V5+) --
+    // the backup may be stranded under an old delegate key if the user
+    // upgraded without the state being migrated to the current delegate yet.
+    // V1–V4 never stored one and cannot deserialize the request.
     #[cfg(target_arch = "wasm32")]
     {
-        for (key_bytes, code_hash_bytes) in LEGACY_DELEGATES.iter() {
-            let legacy_code_hash = CodeHash::new(*code_hash_bytes);
-            let legacy_delegate_key = DelegateKey::new(*key_bytes, legacy_code_hash);
+        for legacy_delegate_key in legacy_targets(&request) {
             send_to_delegate_key(&request, legacy_delegate_key);
         }
     }
@@ -1712,6 +1825,251 @@ mod tests {
                 "signing must never route to a legacy delegate"
             );
             assert_ne!(signing_target(true), legacy);
+        }
+    }
+
+    /// The legacy key at generation index `generation`, built straight from the
+    /// table rather than through the helper under test.
+    fn legacy_key_at(generation: usize) -> DelegateKey {
+        let (key_bytes, code_hash_bytes) = LEGACY_DELEGATES[generation];
+        DelegateKey::new(key_bytes, CodeHash::new(code_hash_bytes))
+    }
+
+    /// Generation indices (V1 = 0) of the delegates in `targets`.
+    fn generations_of(targets: &[DelegateKey]) -> Vec<usize> {
+        targets
+            .iter()
+            .map(|key| {
+                (0..LEGACY_DELEGATES.len())
+                    .find(|&i| legacy_key_at(i) == *key)
+                    .expect("every target must be a legacy delegate")
+            })
+            .collect()
+    }
+
+    // Real registry indices: V3 = 2, V4 = 3, V5 = 4, V8 = 7. Pinned against
+    // the WASM blobs by `generation_capabilities_match_the_registry`.
+    const V3: usize = 2;
+    const V4: usize = 3;
+    const V5: usize = 4;
+    const V8: usize = 7;
+
+    fn site_state_request() -> delta_core::DelegateRequest {
+        delta_core::DelegateRequest::GetSiteState {
+            prefix: "abcdefghij".to_string(),
+        }
+    }
+
+    /// freenet/delta#112: a V3 delegate answers `GetKnownSites`, which is how
+    /// the per-prefix `GetSiteState` follow-up reached it — and V3 cannot
+    /// deserialize `GetSiteState`. A V5+ responder must still be asked, since
+    /// its backup may be the only remaining copy of the site.
+    #[test]
+    fn site_state_follow_up_goes_only_to_a_responder_that_has_backups() {
+        let prefixes = vec!["abcdefghij".to_string(), "klmnopqrst".to_string()];
+        assert!(
+            site_state_follow_ups(&legacy_key_at(V3), &prefixes).is_empty(),
+            "V3 has no GetSiteState; asking it only logs a gateway ERROR"
+        );
+        assert!(site_state_follow_ups(&legacy_key_at(V4), &prefixes).is_empty());
+        for generation in V5..LEGACY_DELEGATES.len() {
+            let asked: Vec<String> = site_state_follow_ups(&legacy_key_at(generation), &prefixes)
+                .iter()
+                .map(|req| format!("{req:?}"))
+                .collect();
+            assert_eq!(
+                asked,
+                vec![
+                    format!(
+                        "{:?}",
+                        delta_core::DelegateRequest::GetSiteState {
+                            prefix: prefixes[0].clone()
+                        }
+                    ),
+                    format!(
+                        "{:?}",
+                        delta_core::DelegateRequest::GetSiteState {
+                            prefix: prefixes[1].clone()
+                        }
+                    ),
+                ],
+                "generation {generation} holds state backups and must be asked for every prefix"
+            );
+        }
+        // A responder that is not a known legacy generation keeps the old
+        // behaviour: asked.
+        assert_eq!(
+            site_state_follow_ups(&current_delegate_key(), &prefixes).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn site_state_backup_fan_out_skips_generations_without_backups() {
+        assert_eq!(
+            generations_of(&legacy_targets(&site_state_request())),
+            (V5..LEGACY_DELEGATES.len()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn per_prefix_key_fan_out_skips_generations_that_predate_it() {
+        assert_eq!(
+            generations_of(&legacy_targets(&per_prefix_key_migration_request(
+                "abcdefghij"
+            ))),
+            (V8..LEGACY_DELEGATES.len()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The sweep sends each generation exactly the requests it can decode, and
+    /// nothing it can decode is dropped (a dropped request is silently lost
+    /// data). Also pins the load-bearing order: generation-major, oldest first,
+    /// `GetPublicKey` / `GetKnownSites` / `GetSigningKey`.
+    #[test]
+    fn legacy_sweep_sends_each_generation_only_what_it_understands() {
+        let mut expected = Vec::new();
+        for generation in 0..LEGACY_DELEGATES.len() {
+            expected.push((generation, "GetPublicKey".to_string()));
+            if generation >= V3 {
+                expected.push((generation, "GetKnownSites".to_string()));
+            }
+            if generation >= V4 {
+                expected.push((generation, "GetSigningKey".to_string()));
+            }
+        }
+        let plan = legacy_sweep_plan();
+        for (generation, key, _) in &plan {
+            assert_eq!(*key, legacy_key_at(*generation));
+        }
+        let actual: Vec<_> = plan
+            .into_iter()
+            .map(|(g, _, req)| (g, format!("{req:?}")))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// The four legacy fan-outs above run only under `wasm32`, so no native
+    /// test can drive them. This pins, by reading the source, that each one
+    /// sends only what the gated helpers return, and that the legacy table is
+    /// touched only by an allowlist of functions — so a new ungated loop over
+    /// it (in any shape: `for .. in`, `0..len()`, `.iter().map(..)`) fails here
+    /// and re-opening freenet/delta#112 needs a deliberate edit of this list. A
+    /// source pin is the right tool because the call sites are unreachable
+    /// natively; the helpers' behaviour is pinned by the tests above. Needles
+    /// are built at runtime so this test cannot satisfy itself via
+    /// `include_str!`. Scope: this file only. `LEGACY_DELEGATES` is `pub`, and
+    /// the one other legacy sender (`delegate_migration.rs`, via
+    /// `send_to_delegate_key_pub`) gates itself on the same table.
+    #[test]
+    fn every_legacy_fan_out_is_capability_gated() {
+        let src = include_str!("delegate.rs");
+        let production = &src[..src
+            .find(&format!("{}{}", "#[cfg(test)]\nmod ", "tests"))
+            .expect("test module marker")];
+        let body_of = |sig: &str| -> &str {
+            let rest = production
+                .split(sig)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{sig} must exist"));
+            &rest[..rest.find("\n}\n").expect("brace-bounded body")]
+        };
+        let send = format!("{}{}", "send_to_delegate_", "key(");
+
+        // Each fan-out sends exactly once, from a loop over the gated helper.
+        let sweep = body_of("fn fire_legacy_migration()");
+        assert!(sweep.contains(&format!("{}{}", "in legacy_sweep_", "plan()")));
+        let gated_loop = format!(
+            "{}{}",
+            "for legacy_delegate_key in legacy_", "targets(&request)"
+        );
+        for sig in [
+            "fn migrate_per_prefix_signing_key(",
+            "pub fn request_site_state_backup(",
+        ] {
+            let body = body_of(sig);
+            assert!(
+                body.contains(&gated_loop),
+                "{sig} must send via legacy_targets"
+            );
+            assert_eq!(
+                body.matches(&send).count(),
+                1,
+                "{sig}: one legacy send only"
+            );
+        }
+        assert!(production.contains(&format!(
+            "{}{}",
+            "for req in site_state_follow_", "ups(&responding_key, &legacy_prefixes)"
+        )));
+        assert_eq!(
+            production
+                .matches(&format!("{}{}", send, "&req, responding_key"))
+                .count(),
+            1,
+            "the GetSiteState follow-up must be the only send to the responder"
+        );
+
+        // Every send in this file is accounted for: the four legacy fan-outs
+        // above, `send_delegate_request` and `send_signing_request` (current
+        // delegate only), `send_to_delegate_key_pub` (the freenet-migrate
+        // transport, gated by `DeltaPredecessorIo`), and the definition. A new
+        // send anywhere — say to `responding_key` with another request kind —
+        // must come through here and be checked against the capability table.
+        assert_eq!(
+            production.matches(&send).count(),
+            7,
+            "a send to a delegate was added or removed; if it can reach a legacy \
+             delegate, gate it through legacy_targets / delegate_understands"
+        );
+
+        // Only these functions may touch the legacy table or build a legacy
+        // key. `fire_legacy_migration` may only check emptiness / log the count.
+        let allowed = [
+            "is_newest_legacy_delegate",
+            "legacy_delegate_key",
+            "legacy_generation_of",
+            "legacy_targets",
+            "legacy_sweep_plan",
+            // The freenet-migrate walk, gated by `DeltaPredecessorIo`.
+            "start_delegate_secret_migration",
+        ];
+        let table = format!("{}{}", "LEGACY_", "DELEGATES");
+        let key_ctor = format!("{}{}", "legacy_delegate_", "key(");
+        let mut current_fn = "";
+        for line in production.lines() {
+            let trimmed = line.trim_start();
+            // Every column-0 line that opens an item resets the tracker, so a
+            // `pub(crate) fn`, `async fn` or `const` cannot inherit the name of
+            // an allowlisted function above it. A non-fn item gets no name and
+            // is never allowed to touch the table.
+            let opens_item = !line.is_empty()
+                && !line.starts_with(char::is_whitespace)
+                && !["}", ")", "]", "#[", "//"]
+                    .iter()
+                    .any(|p| line.starts_with(p));
+            if opens_item {
+                current_fn = match line.rfind("fn ") {
+                    Some(at) => {
+                        let rest = &line[at + 3..];
+                        &rest[..rest.find(['(', '<']).unwrap_or(rest.len())]
+                    }
+                    None => "",
+                };
+            }
+            if trimmed.starts_with("//") || !(line.contains(&table) || line.contains(&key_ctor)) {
+                continue;
+            }
+            let ok = allowed.contains(&current_fn)
+                || (current_fn == "fire_legacy_migration"
+                    && (trimmed == format!("if {table}.is_empty() {{")
+                        || trimmed == format!("{table}.len()")));
+            assert!(
+                ok,
+                "`{}` in fn {current_fn}: send to legacy delegates through \
+                 legacy_targets / legacy_sweep_plan / site_state_follow_ups",
+                trimmed
+            );
         }
     }
 
@@ -1961,7 +2319,7 @@ mod tests {
     /// current delegate's `KnownSites` arm, and `register_delegate()` re-issues
     /// `load_known_sites()` on every reconnect — so the call site fires more
     /// than once by design. If the internal `if !already_fired` guard is
-    /// dropped, every reconnect re-dispatches all 3xN legacy probes.
+    /// dropped, every reconnect re-dispatches up to 3xN legacy probes.
     ///
     /// The latch must also be taken BEFORE the guard, otherwise it never
     /// latches at all. Both facts are checked inside the function body only,
