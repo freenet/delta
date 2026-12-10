@@ -1433,6 +1433,7 @@ pub mod correlation {
     pub struct SlotState {
         reply: Option<DelegateResponse>,
         timed_out: bool,
+        aborted: bool,
         waker: Option<Waker>,
     }
 
@@ -1441,11 +1442,17 @@ pub mod correlation {
     /// (which awaits it).
     pub type Slot = Rc<RefCell<SlotState>>;
 
+    /// Whether `slot` was aborted by a connection disconnect before resolving.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn is_aborted(slot: &Slot) -> bool {
+        slot.borrow().aborted
+    }
+
     /// Expire `slot` if it has not been resolved, waking its awaiter so the
     /// round-trip resolves as `None` (silence) instead of hanging the walk.
     pub fn mark_timed_out(slot: &Slot) {
         let mut state = slot.borrow_mut();
-        if state.reply.is_some() {
+        if state.reply.is_some() || state.aborted {
             return;
         }
         state.timed_out = true;
@@ -1513,6 +1520,25 @@ pub mod correlation {
             true
         }
 
+        /// Abort every parked await (e.g. when the WebSocket drops mid-walk).
+        ///
+        /// Drains the registry and wakes every pending waiter so an interrupted
+        /// migration task exits immediately instead of lingering for its 10 s
+        /// per-predecessor timeouts and colliding with the reconnect's walk.
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        pub fn abort_all(&self) {
+            let drained: Vec<Pending> = self.pending.borrow_mut().drain(..).collect();
+            for entry in drained {
+                let mut slot = entry.slot.borrow_mut();
+                if slot.reply.is_none() {
+                    slot.aborted = true;
+                    if let Some(waker) = slot.waker.take() {
+                        waker.wake();
+                    }
+                }
+            }
+        }
+
         /// How many awaits are parked. Test observability.
         pub fn pending_len(&self) -> usize {
             self.pending.borrow().len()
@@ -1539,7 +1565,7 @@ pub mod correlation {
             if let Some(reply) = state.reply.take() {
                 return Poll::Ready(Some(reply));
             }
-            if state.timed_out {
+            if state.timed_out || state.aborted {
                 return Poll::Ready(None);
             }
             state.waker = Some(cx.waker().clone());
@@ -1588,31 +1614,70 @@ pub mod wasm_transport {
         REGISTRY.with(|registry| registry.offer(responding_key, response))
     }
 
-    /// The production [`DeltaDelegateChannel`].
-    pub struct WasmChannel;
+    /// Transport error returned when the WebSocket disconnects mid-walk and
+    /// interrupts the active secret-migration round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChannelDisconnected;
+
+    /// Abort every in-flight migration await after a WebSocket disconnect so
+    /// the interrupted walk exits immediately rather than colliding with the
+    /// reconnect's walk in `REGISTRY`.
+    pub fn abort_pending() {
+        REGISTRY.with(PendingRegistry::abort_all);
+    }
+
+    /// The production [`DeltaDelegateChannel`], bound to the secret-migration
+    /// `generation` it was created for.
+    pub struct WasmChannel {
+        generation: u64,
+    }
+
+    impl WasmChannel {
+        pub fn new(generation: u64) -> Self {
+            Self { generation }
+        }
+    }
 
     impl DeltaDelegateChannel for WasmChannel {
-        type Error = core::convert::Infallible;
+        type Error = ChannelDisconnected;
 
         fn request(
             &self,
             target: &DelegateKey,
             request: DelegateRequest,
         ) -> impl Future<Output = Result<Option<DelegateResponse>, Self::Error>> {
-            let slot = match REGISTRY.with(|registry| registry.register(target, &request)) {
-                Some(slot) => {
-                    super::super::delegate::send_to_delegate_key_pub(&request, target.clone());
-                    arm_timeout(slot.clone());
-                    slot
-                }
-                None => {
-                    // A request the delegate does not understand is never sent.
-                    let slot: Slot = Slot::default();
-                    correlation::mark_timed_out(&slot);
-                    slot
+            let generation = self.generation;
+            let stale_before_send =
+                !super::super::delegate::secret_migration_generation_is_current(generation);
+            let slot = if stale_before_send {
+                None
+            } else {
+                match REGISTRY.with(|registry| registry.register(target, &request)) {
+                    Some(slot) => {
+                        super::super::delegate::send_to_delegate_key_pub(&request, target.clone());
+                        arm_timeout(slot.clone());
+                        Some(slot)
+                    }
+                    None => {
+                        // A request the delegate does not understand is never sent.
+                        let slot: Slot = Slot::default();
+                        correlation::mark_timed_out(&slot);
+                        Some(slot)
+                    }
                 }
             };
-            async move { Ok(correlation::ReplyFuture { slot }.await) }
+            async move {
+                let Some(slot) = slot else {
+                    return Err(ChannelDisconnected);
+                };
+                let reply = correlation::ReplyFuture { slot: slot.clone() }.await;
+                if correlation::is_aborted(&slot)
+                    || !super::super::delegate::secret_migration_generation_is_current(generation)
+                {
+                    return Err(ChannelDisconnected);
+                }
+                Ok(reply)
+            }
         }
     }
 
@@ -3013,5 +3078,20 @@ mod tests {
                 "{request:?} must still be answered by it"
             );
         }
+    }
+
+    #[test]
+    fn abort_all_wakes_and_marks_pending_slot_aborted() {
+        let registry = correlation::PendingRegistry::new();
+        let target = diff::delegate_key([0x77; 32]);
+        let slot = registry
+            .register(&target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+        assert_eq!(registry.pending_len(), 1);
+
+        registry.abort_all();
+        assert_eq!(registry.pending_len(), 0);
+        assert!(correlation::is_aborted(&slot));
+        assert!(diff::block_on(correlation::ReplyFuture { slot }).is_none());
     }
 }
