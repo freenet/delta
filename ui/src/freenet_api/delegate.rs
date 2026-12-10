@@ -815,10 +815,18 @@ fn arm_discovery_settle_if_ready() {
             // 1. UI settle deadline (6 s): ends the "Looking for your sites"
             //    spinner once the normal round-trip window passes, unless a
             //    known send failure occurred in this round. Does NOT seal
-            //    `LEGACY_SWEEP`.
+            //    `LEGACY_SWEEP`. Track wall-clock overshoot so OS sleep right
+            //    after dispatch does not shorten the completion window.
+            let grace_start_ms = js_sys::Date::now();
             gloo_timers::future::sleep(std::time::Duration::from_millis(DISCOVERY_SETTLE_GRACE_MS))
                 .await;
-            if settle_timer_may_fire(generation) && !LEGACY_SWEEP.has_send_failure(generation) {
+            let grace_elapsed_ms = js_sys::Date::now() - grace_start_ms;
+            let grace_drifted = grace_elapsed_ms
+                > DISCOVERY_SETTLE_GRACE_MS as f64 + SWEEP_SUSPEND_DRIFT_ALLOWANCE_MS;
+            if !grace_drifted
+                && settle_timer_may_fire(generation)
+                && !LEGACY_SWEEP.has_send_failure(generation)
+            {
                 state::settle_site_discovery();
             }
 
@@ -831,7 +839,11 @@ fn arm_discovery_settle_if_ready() {
             //    times out under transient congestion (or tab suspend drift),
             //    wait another window and re-check rather than stranding
             //    `LEGACY_SWEEP` in `InFlight` for hours.
-            let remaining_ms = LEGACY_SWEEP_COMPLETION_MS.saturating_sub(DISCOVERY_SETTLE_GRACE_MS);
+            let remaining_ms = if grace_drifted {
+                LEGACY_SWEEP_COMPLETION_MS
+            } else {
+                LEGACY_SWEEP_COMPLETION_MS.saturating_sub(DISCOVERY_SETTLE_GRACE_MS)
+            };
             let mut wait_ms = remaining_ms;
             loop {
                 let sleep_start_ms = js_sys::Date::now();
@@ -861,12 +873,20 @@ fn arm_discovery_settle_if_ready() {
                 ) {
                     request_public_key();
                 }
+                let ping_start_ms = js_sys::Date::now();
                 gloo_timers::future::sleep(std::time::Duration::from_millis(
                     LIVENESS_PING_TIMEOUT_MS,
                 ))
                 .await;
                 if !settle_timer_may_fire(generation) || LEGACY_SWEEP.has_send_failure(generation) {
                     return;
+                }
+                let ping_elapsed_ms = js_sys::Date::now() - ping_start_ms;
+                if ping_elapsed_ms
+                    > LIVENESS_PING_TIMEOUT_MS as f64 + SWEEP_SUSPEND_DRIFT_ALLOWANCE_MS
+                {
+                    wait_ms = LEGACY_SWEEP_COMPLETION_MS;
+                    continue;
                 }
                 if current_delegate_reply_seq() > seq_before
                     && matches!(
@@ -875,6 +895,7 @@ fn arm_discovery_settle_if_ready() {
                     )
                 {
                     LEGACY_SWEEP.mark_completed(generation);
+                    state::settle_site_discovery();
                     return;
                 }
                 wait_ms = LEGACY_SWEEP_COMPLETION_MS;
@@ -1245,7 +1266,7 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             // restore_known_sites starts, and from
                             // request_site_state_backup on every V5+ legacy.
                             for req in site_state_follow_ups(&responding_key, &legacy_prefixes) {
-                                send_to_delegate_key(&req, responding_key.clone());
+                                send_to_delegate_key(&req, responding_key.clone(), None);
                             }
                         }
                     }
@@ -1484,7 +1505,7 @@ pub fn has_current_key() -> bool {
 
 /// Send a request to the current delegate.
 fn send_delegate_request(request: &delta_core::DelegateRequest) {
-    send_to_delegate_key(request, current_delegate_key());
+    send_to_delegate_key(request, current_delegate_key(), None);
 }
 
 /// Extract the prefix from a signing-related delegate request, so
@@ -1540,14 +1561,18 @@ fn send_signing_request(request: &delta_core::DelegateRequest) {
              may fail transiently until per-prefix key migration completes",
         );
     }
-    send_to_delegate_key(request, signing_target(current_has_key));
+    send_to_delegate_key(request, signing_target(current_has_key), None);
 }
 
 /// Public wrapper so the `freenet-migrate` transport can address a specific
-/// delegate. Same fire-and-forget send the rest of this module uses; the
-/// migration layers request/reply correlation on top of it.
-pub fn send_to_delegate_key_pub(request: &delta_core::DelegateRequest, delegate_key: DelegateKey) {
-    send_to_delegate_key(request, delegate_key);
+/// delegate and abort its awaited slot immediately if the send fails or
+/// `WEB_API` is absent (so send failures never decay into `Unresponsive { error: None }`).
+pub fn send_to_delegate_key_pub(
+    request: &delta_core::DelegateRequest,
+    delegate_key: DelegateKey,
+    on_send_failure: impl FnOnce() + 'static,
+) {
+    send_to_delegate_key(request, delegate_key, Some(Box::new(on_send_failure)));
 }
 
 /// Carry predecessor delegates' secrets forward onto the current delegate, via
@@ -1659,11 +1684,20 @@ pub fn start_delegate_secret_migration() {
     }
 }
 
-fn send_to_delegate_key(request: &delta_core::DelegateRequest, delegate_key: DelegateKey) {
+fn send_to_delegate_key(
+    request: &delta_core::DelegateRequest,
+    delegate_key: DelegateKey,
+    on_send_failure: Option<Box<dyn FnOnce()>>,
+) {
     #[cfg(target_arch = "wasm32")]
     {
         let mut payload = Vec::new();
-        into_writer(request, &mut payload).expect("CBOR serialization");
+        if into_writer(request, &mut payload).is_err() {
+            if let Some(on_fail) = on_send_failure {
+                on_fail();
+            }
+            return;
+        }
 
         let app_msg = ApplicationMessage::new(payload).processed(false);
 
@@ -1679,13 +1713,18 @@ fn send_to_delegate_key(request: &delta_core::DelegateRequest, delegate_key: Del
             if let Some(web_api) = api.as_mut() {
                 if let Err(e) = web_api.send(client_request).await {
                     log(&format!("Delta: delegate request failed: {e:?}"));
+                    if let Some(on_fail) = on_send_failure {
+                        on_fail();
+                    }
                 }
+            } else if let Some(on_fail) = on_send_failure {
+                on_fail();
             }
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (request, delegate_key);
+        let _ = (request, delegate_key, on_send_failure);
     }
 }
 
@@ -1844,9 +1883,14 @@ fn fire_legacy_migration() {
         // If a long (>90 s) startup outage tripped the page-load fallback
         // before the first `KnownSites` arrived, reopen discovery so the user
         // sees "Looking for your sites" rather than bare "Welcome to Delta"
-        // while this first legacy sweep runs (#53).
-        if state::SITES.read().is_empty() {
+        // while this first legacy sweep runs (#53), and pair reopening with a
+        // fresh fallback deadline so a non-disconnect send failure can never
+        // strand the spinner (`state.rs`).
+        if state::SITES.read().is_empty()
+            && *state::SITE_DISCOVERY.read() == state::SiteDiscovery::Settled
+        {
             state::reopen_site_discovery();
+            arm_discovery_fallback();
         }
         log(&format!(
             "Delta: attempting migration from {} legacy delegate(s)",
@@ -1951,7 +1995,7 @@ fn migrate_per_prefix_signing_key(prefix: &str) {
         // Probe every legacy delegate that understands it (V8+ recovery).
         let mut probed = 0;
         for legacy_delegate_key in legacy_targets(&request) {
-            send_to_delegate_key(&request, legacy_delegate_key);
+            send_to_delegate_key(&request, legacy_delegate_key, None);
             probed += 1;
         }
         log(&format!(
@@ -1992,7 +2036,7 @@ pub fn request_site_state_backup(prefix: &str) {
     #[cfg(target_arch = "wasm32")]
     {
         for legacy_delegate_key in legacy_targets(&request) {
-            send_to_delegate_key(&request, legacy_delegate_key);
+            send_to_delegate_key(&request, legacy_delegate_key, None);
         }
     }
 }
@@ -2669,6 +2713,18 @@ mod tests {
             "all three failure branches (CBOR encode, web_api.send Err, WEB_API None) \
              must record a send failure so a partial dispatch cannot seal as Completed"
         );
+        // If a >90 s startup outage settled discovery before the first sweep
+        // started, reopening discovery must pair with arm_discovery_fallback().
+        let reopen_at = body
+            .find(&format!("{}{}", "reopen_site_", "discovery()"))
+            .expect("fire_legacy_migration must reopen discovery if already settled");
+        let fallback_at = body
+            .find(&format!("{}{}", "arm_discovery_", "fallback()"))
+            .expect("reopening discovery in fire_legacy_migration must re-arm fallback");
+        assert!(
+            reopen_at < fallback_at,
+            "arm_discovery_fallback() must pair with reopen_site_discovery()"
+        );
     }
 
     /// Pin the wasm-only completion and disconnect wiring that native unit
@@ -2753,18 +2809,38 @@ mod tests {
                 >= 3,
             "every sleep in arm_discovery_settle_if_ready must re-check settle_timer_may_fire"
         );
-
-        // Pin that `handle_delegate_response` actually produces
-        // `CURRENT_DELEGATE_REPLY_SEQ` updates for current-delegate replies
-        // and records observed legacy generations for `report_may_seal_page_load`.
-        let handle = body_of("pub fn handle_delegate_response(");
         assert!(
-            handle.contains(&format!("{}{}", "note_current_delegate_", "reply()")),
-            "handle_delegate_response must call note_current_delegate_reply() for current-delegate responses"
+            grace
+                .matches(&format!("{}{}", "SWEEP_SUSPEND_DRIFT_", "ALLOWANCE_MS"))
+                .count()
+                >= 3
+                && grace.contains(&format!("{}{}", "js_sys::Date::", "now()")),
+            "arm_discovery_settle_if_ready must guard grace, completion, and ping sleeps against OS/tab suspend drift"
+        );
+
+        // Pin that `handle_delegate_response` produces `CURRENT_DELEGATE_REPLY_SEQ`
+        // strictly inside `if !is_legacy` and records observed legacy generations
+        // in the `else` arm.
+        let handle = body_of("pub fn handle_delegate_response(");
+        let reply_branch_start = handle
+            .find(&format!("{}{}", "if !is_", "legacy {"))
+            .expect("handle_delegate_response must branch on !is_legacy");
+        let reply_branch_end = reply_branch_start
+            + handle[reply_branch_start..]
+                .find("\n            }\n")
+                .expect("if !is_legacy block must close");
+        let reply_branch = &handle[reply_branch_start..reply_branch_end];
+        let else_at = reply_branch
+            .find("} else if")
+            .expect("if !is_legacy must have an else branch for legacy generations");
+        assert!(
+            reply_branch[..else_at].contains(&format!("{}{}", "note_current_delegate_", "reply()")),
+            "note_current_delegate_reply() must run strictly inside if !is_legacy"
         );
         assert!(
-            handle.contains(&format!("{}{}", "note_observed_legacy_", "generation(")),
-            "handle_delegate_response must record observed legacy generations"
+            reply_branch[else_at..]
+                .contains(&format!("{}{}", "note_observed_legacy_", "generation(")),
+            "note_observed_legacy_generation must run strictly in the legacy branch"
         );
 
         let fallback = body_of("pub fn arm_discovery_fallback()");

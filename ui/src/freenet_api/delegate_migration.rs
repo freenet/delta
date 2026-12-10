@@ -1576,13 +1576,16 @@ pub mod correlation {
         /// first. Returns `true` if it was consumed.
         pub fn offer(&self, responding_key: &DelegateKey, response: &DelegateResponse) -> bool {
             let mut pending = self.pending.borrow_mut();
-            // An await that already timed out has resolved as silence and
-            // nobody is listening on it. Left parked, it would swallow the
-            // next matching reply (oldest waiter first) — which may belong to
-            // a LIVE await — and since a timed-out export sub-request fails
-            // the whole fetch, that would turn one timeout into a second,
-            // spurious one.
-            pending.retain(|p| !p.slot.borrow().timed_out);
+            // An await that already timed out or was aborted (e.g. by suspend
+            // timer drift) has resolved as silence/error and nobody is
+            // listening on it. Left parked, it would swallow the next matching
+            // reply (oldest waiter first) — which may belong to a LIVE await —
+            // and since an unanswered export sub-request fails the whole fetch,
+            // that would turn one timeout/abort into a second, spurious one.
+            pending.retain(|p| {
+                let s = p.slot.borrow();
+                !s.timed_out && !s.aborted
+            });
             let Some(index) = pending.iter().position(|p| {
                 p.target == responding_key.bytes() && p.expectation.matches(response)
             }) else {
@@ -1765,7 +1768,12 @@ pub mod wasm_transport {
             } else {
                 match REGISTRY.with(|registry| registry.register(target, &request)) {
                     Some(slot) => {
-                        super::super::delegate::send_to_delegate_key_pub(&request, target.clone());
+                        let abort_slot = slot.clone();
+                        super::super::delegate::send_to_delegate_key_pub(
+                            &request,
+                            target.clone(),
+                            move || correlation::mark_aborted(&abort_slot),
+                        );
                         arm_timeout(slot.clone());
                         Some(slot)
                     }
@@ -3327,6 +3335,76 @@ mod tests {
         ));
     }
 
+    /// A slot aborted in place via `mark_aborted` (e.g. suspend timer drift or
+    /// send failure without a full disconnect) stays parked in `pending` until
+    /// pruned. `offer()` must prune `aborted` slots alongside `timed_out` ones
+    /// so a dead aborted slot can never swallow a later live reply.
+    #[test]
+    fn an_aborted_await_does_not_swallow_a_later_reply() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ReentrantAbortWaker {
+            wakes: AtomicUsize,
+            slot: correlation::Slot,
+        }
+        struct LocalAbortWaker(ReentrantAbortWaker);
+        unsafe impl Send for LocalAbortWaker {}
+        unsafe impl Sync for LocalAbortWaker {}
+        impl Wake for LocalAbortWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.wakes.fetch_add(1, Ordering::SeqCst);
+                // Re-entering `slot.borrow()` inside `wake()` panics with
+                // `BorrowMutError` if `mark_aborted` holds a `RefMut` across `wake()`.
+                assert!(correlation::is_aborted(&self.0.slot));
+            }
+        }
+
+        let registry = correlation::PendingRegistry::new();
+        let target = diff::delegate_key([0x7b; 32]);
+        let stale = registry
+            .register(&target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+
+        let counter = Arc::new(LocalAbortWaker(ReentrantAbortWaker {
+            wakes: AtomicUsize::new(0),
+            slot: stale.clone(),
+        }));
+        let waker = Waker::from(counter.clone());
+        let mut stale_fut = correlation::ReplyFuture {
+            slot: stale.clone(),
+        };
+        assert!(matches!(
+            Pin::new(&mut stale_fut).poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+
+        correlation::mark_aborted(&stale);
+        assert_eq!(counter.0.wakes.load(Ordering::SeqCst), 1);
+        assert!(!registry.has_pending_for(&target));
+        assert!(matches!(
+            Pin::new(&mut stale_fut).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(None)
+        ));
+
+        let live = registry
+            .register(&target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+        assert!(registry.has_pending_for(&target));
+        assert!(registry.offer(
+            &target,
+            &DelegateResponse::Error(correlation::ERR_NO_SIGNING_KEY.into()),
+        ));
+        assert_eq!(registry.pending_len(), 0);
+        assert!(
+            diff::block_on(correlation::ReplyFuture { slot: live }).is_some(),
+            "a live await must receive the reply instead of a suspend-aborted dead slot stealing it"
+        );
+    }
+
     #[test]
     fn report_may_seal_page_load_rejects_retryable_and_accepts_uninstalled() {
         use freenet_migrate::{ImportTally, PredecessorMigration, WriterFailure, WriterStage};
@@ -3361,6 +3439,14 @@ mod tests {
             },
         ]);
         assert!(report_may_seal_page_load(&healthy, 0));
+        // Positive non-zero mask: settled generations (8, 9) WERE observed
+        // responding while unobserved generation 6 is genuinely uninstalled.
+        // Ensures the bitmask check tests the specific generation bit rather
+        // than rejecting every non-zero mask.
+        assert!(
+            report_may_seal_page_load(&healthy, (1u64 << 9) | (1u64 << 8)),
+            "settled generations in observed_legacy_mask must not block sealing unobserved uninstalled generations"
+        );
 
         // If generation 6 WAS observed responding on this node, its `error: None`
         // silence in `SECRET_MIGRATION` was transient congestion — MUST NOT seal.
@@ -3611,8 +3697,34 @@ mod tests {
             "WasmChannel::request must treat an aborted slot as ChannelDisconnected"
         );
         assert!(
-            wasm_mod.contains(&format!("{}{}", "correlation::mark_", "aborted(&slot)")),
-            "arm_timeout must abort slots on browser/OS suspend timer drift"
+            wasm_mod.contains(&format!("{}{}", "correlation::mark_", "aborted(&slot)"))
+                && wasm_mod.contains(&format!("{}{}", "SUSPEND_DRIFT_", "ALLOWANCE_MS"))
+                && wasm_mod.contains(&format!("{}{}", "js_sys::Date::", "now()")),
+            "arm_timeout must detect suspend timer drift via Date::now() and SUSPEND_DRIFT_ALLOWANCE_MS and call mark_aborted"
+        );
+        assert!(
+            wasm_mod.contains(&format!(
+                "{}{}",
+                "correlation::mark_", "aborted(&abort_slot)"
+            )),
+            "WasmChannel::request must abort the slot on send failure"
+        );
+        let load_fn = wasm_mod
+            .split("fn load(")
+            .nth(1)
+            .expect("BrowserMarkers::load must exist");
+        let load_fn = &load_fn[..load_fn
+            .find("\n        fn store(")
+            .expect("store follows load")];
+        let mem_at = load_fn
+            .find(&format!("{}{}", "IN_MEMORY_", "MARKERS.with("))
+            .expect("BrowserMarkers::load must read IN_MEMORY_MARKERS");
+        let ls_at = load_fn
+            .find(&format!("{}{}", "local_", "storage()"))
+            .expect("BrowserMarkers::load must fall back to localStorage");
+        assert!(
+            mem_at < ls_at,
+            "BrowserMarkers::load must check IN_MEMORY_MARKERS before localStorage so a fresher in-memory marker is never shadowed"
         );
         assert!(
             wasm_mod

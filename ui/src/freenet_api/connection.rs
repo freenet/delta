@@ -41,10 +41,16 @@ const RECONNECT_BACKOFF_RESET_STABLE_MS: u64 = 30_000;
 static CONNECTION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the current `CONNECTION_GENERATION` has received at least one
-/// inbound frame from the node. Prevents a half-open socket or suspended tab
-/// from resetting `RECONNECT_BACKOFF` on wall-clock time alone.
+/// inbound frame from the node. Prevents a handshake-only socket that never
+/// produced a single frame from resetting `RECONNECT_BACKOFF`.
 static CONNECTION_SAW_RESPONSE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Maximum acceptable wall-clock overshoot on `RECONNECT_BACKOFF_RESET_STABLE_MS`
+/// before treating the stability sleep as OS/tab suspend drift and waiting a
+/// fresh window rather than resetting backoff immediately on wake.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const BACKOFF_SUSPEND_DRIFT_ALLOWANCE_MS: f64 = 10_000.0;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn begin_new_connection_generation() -> u64 {
@@ -120,7 +126,7 @@ impl ReconnectBackoff {
         reconnect_delay_ms(attempt, jitter_unit)
     }
 
-    /// Reset backoff after a successful WebSocket connection.
+    /// Reset backoff after a stable, responsive WebSocket connection.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn reset(&self) {
         self.attempts.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -291,17 +297,31 @@ pub fn connect_to_freenet() {
                 *CONNECTION_STATUS.write() = ConnectionStatus::Connected;
                 // Reset backoff only after the connection stays up across a
                 // stability window exceeding `LEGACY_SWEEP`'s sealing horizon
-                // AND has received at least one inbound frame from the node.
+                // (retrying the wait if OS/tab suspend drift occurred) AND has
+                // received at least one inbound frame from the node.
                 wasm_bindgen_futures::spawn_local(async move {
-                    gloo_timers::future::sleep(std::time::Duration::from_millis(
-                        RECONNECT_BACKOFF_RESET_STABLE_MS,
-                    ))
-                    .await;
-                    if is_current_connection_generation(conn_gen)
-                        && connection_saw_response()
-                        && matches!(&*CONNECTION_STATUS.read(), ConnectionStatus::Connected)
-                    {
-                        RECONNECT_BACKOFF.reset();
+                    loop {
+                        let started_ms = js_sys::Date::now();
+                        gloo_timers::future::sleep(std::time::Duration::from_millis(
+                            RECONNECT_BACKOFF_RESET_STABLE_MS,
+                        ))
+                        .await;
+                        if !is_current_connection_generation(conn_gen)
+                            || !matches!(&*CONNECTION_STATUS.read(), ConnectionStatus::Connected)
+                        {
+                            return;
+                        }
+                        let elapsed_ms = js_sys::Date::now() - started_ms;
+                        if elapsed_ms
+                            > RECONNECT_BACKOFF_RESET_STABLE_MS as f64
+                                + BACKOFF_SUSPEND_DRIFT_ALLOWANCE_MS
+                        {
+                            continue;
+                        }
+                        if connection_saw_response() {
+                            RECONNECT_BACKOFF.reset();
+                            return;
+                        }
                     }
                 });
                 // Register delegate — hash replay happens after known sites load
@@ -505,10 +525,25 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_handles_extreme_attempts_and_non_finite_jitter() {
-        use super::{reconnect_delay_ms, ReconnectBackoff, RECONNECT_MAX_DELAY_MS};
+        use super::{
+            reconnect_delay_ms, ReconnectBackoff, RECONNECT_BASE_DELAY_MS, RECONNECT_MAX_DELAY_MS,
+        };
 
-        let max_low = RECONNECT_MAX_DELAY_MS / 2;
-        for attempt in [30u32, 31, 64, 1_000, u32::MAX] {
+        // Test BOTH uncapped attempts (0, 1) — so deleting `.clamp(0.0, 1.0)`
+        // cannot be masked by `.min(RECONNECT_MAX_DELAY_MS)` — and capped
+        // extreme attempts up to `u32::MAX`.
+        let cases: &[(u32, u32)] = &[
+            (0, RECONNECT_BASE_DELAY_MS),
+            (1, RECONNECT_BASE_DELAY_MS * 2),
+            (30, RECONNECT_MAX_DELAY_MS),
+            (31, RECONNECT_MAX_DELAY_MS),
+            (64, RECONNECT_MAX_DELAY_MS),
+            (1_000, RECONNECT_MAX_DELAY_MS),
+            (u32::MAX, RECONNECT_MAX_DELAY_MS),
+        ];
+        for &(attempt, ceiling) in cases {
+            let low = ceiling / 2;
+            let mid = low + (ceiling - low) / 2;
             for jitter in [
                 0.0,
                 0.5,
@@ -521,13 +556,13 @@ mod tests {
             ] {
                 let d = reconnect_delay_ms(attempt, jitter);
                 assert!(
-                    (max_low..=RECONNECT_MAX_DELAY_MS).contains(&d),
-                    "attempt={attempt}, jitter={jitter}: got {d} outside [{max_low}, {RECONNECT_MAX_DELAY_MS}]"
+                    (low..=ceiling).contains(&d),
+                    "attempt={attempt}, jitter={jitter}: got {d} outside [{low}, {ceiling}]"
                 );
                 if !jitter.is_finite() {
                     assert_eq!(
-                        d, 45_000,
-                        "non-finite jitter {jitter} must fall back to the 0.5 midpoint (45 000 ms)"
+                        d, mid,
+                        "attempt={attempt}, non-finite jitter {jitter} must fall back to midpoint {mid}"
                     );
                 }
             }
@@ -621,19 +656,59 @@ mod tests {
             connect_fn.contains(&format!("{}{}", "begin_new_connection_", "generation()")),
             "connect_to_freenet must advance CONNECTION_GENERATION"
         );
-        assert!(
-            connect_fn.contains(&format!("{}{}", "note_connection_", "response()")),
-            "on_response must record inbound frames for backoff stability"
-        );
-        assert!(
-            connect_fn.contains(&format!("{}{}", "web_sys::WebSocket::", "OPEN"))
-                && connect_fn.contains(&format!("{}{}", "web_sys::WebSocket::", "CONNECTING")),
-            "on_error must ignore non-disconnect WebApi errors while OPEN or CONNECTING"
-        );
         let gen_guard = format!("{}{}", "is_current_connection_", "generation(conn_gen)");
+
+        // Extract `on_response` (`move |result| { ... },`), `on_error`
+        // (`move |error| { ... },`), and `on_open` (`move || { ... },`).
+        let on_response_rest = connect_fn
+            .split(&format!("{}{}", "move |result| ", "{"))
+            .nth(1)
+            .expect("WebApi::start must pass an on_response closure");
+        let on_response = &on_response_rest[..on_response_rest
+            .find("\n            },")
+            .expect("on_response closure must close cleanly")];
+        let resp_gen_at = on_response
+            .find(&gen_guard)
+            .expect("on_response must guard on is_current_connection_generation(conn_gen)");
+        let note_resp_at = on_response
+            .find(&format!("{}{}", "note_connection_", "response()"))
+            .expect("on_response must call note_connection_response()");
         assert!(
-            connect_fn.matches(&gen_guard).count() >= 4,
-            "all three WebApi::start callbacks plus the stability timer must guard on conn_gen"
+            resp_gen_at < note_resp_at,
+            "on_response must check conn_gen BEFORE calling note_connection_response()"
+        );
+
+        let on_error_rest = connect_fn
+            .split(&format!("{}{}", "move |error| ", "{"))
+            .nth(1)
+            .expect("WebApi::start must pass an on_error closure");
+        let on_error = &on_error_rest[..on_error_rest
+            .find("\n            },")
+            .expect("on_error closure must close cleanly")];
+        let err_gen_at = on_error
+            .find(&gen_guard)
+            .expect("on_error must guard on is_current_connection_generation(conn_gen)");
+        let open_filter_at = on_error
+            .find(&format!("{}{}", "web_sys::WebSocket::", "OPEN"))
+            .expect("on_error must ignore non-disconnect errors while OPEN");
+        let connecting_filter_at = on_error
+            .find(&format!("{}{}", "web_sys::WebSocket::", "CONNECTING"))
+            .expect("on_error must ignore non-disconnect errors while CONNECTING");
+        let err_status_at = on_error
+            .find(&format!("{}{}", "ConnectionStatus::", "Error("))
+            .expect("on_error must set ConnectionStatus::Error on real disconnects");
+        let reset_legacy_at = on_error
+            .find(&format!(
+                "{}{}",
+                "reset_legacy_migration_", "for_reconnect()"
+            ))
+            .expect("on_error must call reset_legacy_migration_for_reconnect()");
+        assert!(
+            err_gen_at < open_filter_at
+                && open_filter_at < err_status_at
+                && connecting_filter_at < err_status_at
+                && err_status_at < reset_legacy_at,
+            "on_error must guard on conn_gen, filter OPEN/CONNECTING before setting Error, and then reset sweeps"
         );
 
         // Extract the exact `on_open` closure (`move || { ... },`).
@@ -661,6 +736,10 @@ mod tests {
         assert!(
             post_sleep.contains(&gen_guard),
             "on_open must re-check is_current_connection_generation(conn_gen) after the stability sleep"
+        );
+        assert!(
+            post_sleep.contains(&format!("{}{}", "BACKOFF_SUSPEND_DRIFT_", "ALLOWANCE_MS")),
+            "on_open must guard stability sleep against OS/tab suspend drift"
         );
         assert!(
             post_sleep.contains(&format!("{}{}", "connection_saw_", "response()")),

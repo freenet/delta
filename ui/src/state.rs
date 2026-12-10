@@ -81,8 +81,9 @@ pub fn settle_site_discovery() {
     }
 }
 
-/// Reopen discovery because a NEW search is starting — specifically, a
-/// reconnect that re-runs an interrupted legacy sweep.
+/// Reopen discovery because a NEW search is starting — either a reconnect that
+/// re-runs an interrupted legacy sweep, or a first sweep starting after a >90 s
+/// startup outage already tripped the initial page-load fallback.
 ///
 /// Settling was originally one-way, on the reasoning that a later reconnect
 /// should not put "looking for your sites" back after the user has been shown
