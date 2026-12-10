@@ -49,95 +49,57 @@ static CURRENT_SITES_LOADED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Used to resolve race: PublicKey may arrive before KnownSites creates the site entry.
 static OWNER_PREFIXES: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 
-/// Maximum number of legacy-migration sweep dispatches allowed in one page load.
-///
-/// A healthy sweep completes once and is never re-run (`SweepPhase::Completed`).
-/// This cap only triggers when the socket repeatedly connects, answers the
-/// current delegate's `KnownSites`, dispatches a sweep, and drops BEFORE the
-/// sweep can complete — bounding a crash-looping node while still allowing up
-/// to four mid-recovery retries on transient drops before requiring a reload.
-const MAX_LEGACY_SWEEPS_PER_LOAD: u32 = 5;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SweepPhase {
     /// Ready to start a sweep (initial state, or previous round was interrupted
-    /// by a disconnect and retry budget remains).
+    /// by a disconnect).
     Idle,
     /// A sweep was dispatched in `round` and has not yet completed cleanly.
     InFlight {
         round: u64,
         /// Set if any dispatch send failed during this round. A round with a
-        /// send failure cannot seal as `Completed` even if its settle timer
-        /// fires without an explicit disconnect first.
+        /// send failure cannot seal as `Completed`.
         send_failed: bool,
     },
-    /// A sweep ran to completion without disconnect or send failure. Later
-    /// reconnects in this page load must not re-run it.
+    /// A sweep ran to completion with confirmed node liveness and no send
+    /// failures. Later reconnects in this page load will not re-run it.
     Completed,
-    /// Interrupted sweeps hit `max_dispatches` for this page load. No further
-    /// automatic sweeps will fire until the user reloads.
-    Capped,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DisconnectReset {
-    /// Sweep was not in flight (never started, already completed, or already
-    /// capped). Do not reset or reopen discovery.
-    NoAction,
-    /// Sweep was interrupted mid-flight and still has retry budget: reset to
-    /// `Idle` so the next reconnect re-runs it (#53).
-    ResetForRetry,
-    /// Sweep was interrupted mid-flight and exhausted `max_dispatches`: moved
-    /// to `Capped`.
-    CapReached,
-}
-
-struct SweepInner {
-    phase: SweepPhase,
-    dispatches: u32,
-    max_dispatches: u32,
 }
 
 /// Host-testable lifecycle tracker for a per-page-load legacy migration sweep.
 ///
 /// Uses a plain `Mutex` (like `DISCOVERY_GENERATION`'s atomic) so native unit
-/// tests can drive begin / complete / disconnect / cap transitions directly
-/// without a Dioxus runtime.
+/// tests can drive begin / complete / disconnect transitions directly without
+/// a Dioxus runtime. Interrupted sweeps stay eligible for retry on reconnect
+/// (throttled by `connection::RECONNECT_BACKOFF`, which does not reset until a
+/// connection survives its stability window) rather than hitting a silent
+/// permanent cap that could strand a returning user.
 struct SweepLifecycle {
-    inner: std::sync::Mutex<SweepInner>,
+    phase: std::sync::Mutex<SweepPhase>,
 }
 
 impl SweepLifecycle {
-    const fn new(max_dispatches: u32) -> Self {
+    const fn new() -> Self {
         Self {
-            inner: std::sync::Mutex::new(SweepInner {
-                phase: SweepPhase::Idle,
-                dispatches: 0,
-                max_dispatches,
-            }),
+            phase: std::sync::Mutex::new(SweepPhase::Idle),
         }
     }
 
     /// Claim the right to dispatch a sweep for `round`.
     ///
-    /// Returns `true` only when `Idle` and under `max_dispatches`. Calling this
-    /// again while `InFlight`, `Completed`, or `Capped` returns `false`.
+    /// Returns `true` only when `Idle`. Calling this again while `InFlight` or
+    /// `Completed` returns `false`.
     fn try_begin(&self, round: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.phase {
-            SweepPhase::Idle if inner.dispatches < inner.max_dispatches => {
-                inner.dispatches += 1;
-                inner.phase = SweepPhase::InFlight {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
+            SweepPhase::Idle => {
+                *phase = SweepPhase::InFlight {
                     round,
                     send_failed: false,
                 };
                 true
             }
-            SweepPhase::Idle => {
-                inner.phase = SweepPhase::Capped;
-                false
-            }
-            SweepPhase::InFlight { .. } | SweepPhase::Completed | SweepPhase::Capped => false,
+            SweepPhase::InFlight { .. } | SweepPhase::Completed => false,
         }
     }
 
@@ -145,11 +107,11 @@ impl SweepLifecycle {
     /// round from sealing as `Completed`.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn record_send_failure(&self, round: u64) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         if let SweepPhase::InFlight {
             round: active,
             send_failed,
-        } = &mut inner.phase
+        } = &mut *phase
         {
             if *active == round {
                 *send_failed = true;
@@ -157,18 +119,31 @@ impl SweepLifecycle {
         }
     }
 
+    /// Whether `round` is currently `InFlight` with a recorded send failure.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn has_send_failure(&self, round: u64) -> bool {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            *phase,
+            SweepPhase::InFlight {
+                round: active,
+                send_failed: true,
+            } if active == round
+        )
+    }
+
     /// Mark `round` completed if it is still the active `InFlight` round and
     /// suffered no send failures. Returns `true` iff the phase transitioned to
     /// `Completed`.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn mark_completed(&self, round: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.phase {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
             SweepPhase::InFlight {
                 round: active,
                 send_failed: false,
             } if active == round => {
-                inner.phase = SweepPhase::Completed;
+                *phase = SweepPhase::Completed;
                 true
             }
             _ => false,
@@ -177,30 +152,23 @@ impl SweepLifecycle {
 
     /// Handle a WebSocket disconnect.
     ///
-    /// Only an `InFlight` sweep is interrupted and eligible for retry. A
-    /// `Completed` sweep stays `Completed` so reconnects do not re-dispatch
-    /// the legacy request train (freenet/delta#57).
-    fn on_disconnect(&self) -> DisconnectReset {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.phase {
+    /// Only an `InFlight` sweep is interrupted and reset to `Idle` for retry
+    /// (returning `true`). A `Completed` sweep stays `Completed` so reconnects
+    /// do not re-dispatch the legacy request train (freenet/delta#57).
+    fn on_disconnect(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
             SweepPhase::InFlight { .. } => {
-                if inner.dispatches < inner.max_dispatches {
-                    inner.phase = SweepPhase::Idle;
-                    DisconnectReset::ResetForRetry
-                } else {
-                    inner.phase = SweepPhase::Capped;
-                    DisconnectReset::CapReached
-                }
+                *phase = SweepPhase::Idle;
+                true
             }
-            SweepPhase::Idle | SweepPhase::Completed | SweepPhase::Capped => {
-                DisconnectReset::NoAction
-            }
+            SweepPhase::Idle | SweepPhase::Completed => false,
         }
     }
 
     #[cfg(test)]
     fn phase(&self) -> SweepPhase {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).phase
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -208,15 +176,16 @@ impl SweepLifecycle {
 ///
 /// Deferring legacy queries until the current delegate's `KnownSites` response
 /// arrives guarantees that a legacy response cannot race ahead of the current
-/// one and resurrect deleted sites. Once the sweep runs uninterrupted through
-/// its grace window (`DISCOVERY_SETTLE_GRACE_MS`) with no send failures, it
-/// transitions to `Completed` and reconnects in this page load will not re-run
-/// it (freenet/delta#57). A disconnect while `InFlight` resets it so the
-/// reconnect re-probes (#53).
+/// one and resurrect deleted sites. Once the sweep survives its completion
+/// window (`LEGACY_SWEEP_COMPLETION_MS`) with no send failures AND a live
+/// current-delegate reply confirms the socket is not half-open, it transitions
+/// to `Completed` and reconnects in this page load will not re-run it
+/// (freenet/delta#57). A disconnect while `InFlight` resets it so the reconnect
+/// re-probes (#53).
 ///
 /// Note it stays `Idle` forever when `LEGACY_DELEGATES` is empty, because
 /// `fire_legacy_migration` returns before latching.
-static LEGACY_SWEEP: SweepLifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+static LEGACY_SWEEP: SweepLifecycle = SweepLifecycle::new();
 
 /// Lifecycle of the `freenet-migrate` secret carry-forward
 /// ([`start_delegate_secret_migration`]).
@@ -228,10 +197,28 @@ static LEGACY_SWEEP: SweepLifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_
 /// sees it). Without a latch that is a self-retrigger loop: each run spawns
 /// another run, one per data-bearing predecessor.
 ///
-/// Once the async walk finishes uninterrupted it transitions to `Completed` so
-/// later reconnects do not re-run it; a disconnect mid-walk aborts pending
-/// transport slots and resets it so the reconnect retries cleanly.
-static SECRET_MIGRATION: SweepLifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+/// Once the async walk finishes cleanly (`report_may_seal_page_load`) with a
+/// live post-walk current-delegate ping it transitions to `Completed` so later
+/// reconnects do not re-run it; a disconnect mid-walk aborts pending transport
+/// slots and resets it so the reconnect retries cleanly.
+static SECRET_MIGRATION: SweepLifecycle = SweepLifecycle::new();
+
+/// Monotonic count of valid responses received from the CURRENT delegate.
+/// Used by the legacy-sweep completion check to prove the socket and node are
+/// still alive before sealing `LEGACY_SWEEP` as `Completed` (preventing a
+/// half-open TCP drop or suspended browser tab from sealing on wall-clock time
+/// alone).
+static CURRENT_DELEGATE_REPLY_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn current_delegate_reply_seq() -> u64 {
+    CURRENT_DELEGATE_REPLY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn note_current_delegate_reply() {
+    CURRENT_DELEGATE_REPLY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Monotonic round id for `start_delegate_secret_migration`, incremented when
 /// a disconnect interrupts an in-flight secret-migration walk so `WasmChannel`
@@ -712,10 +699,22 @@ fn legacy_sweep_plan() -> Vec<(usize, DelegateKey, delta_core::DelegateRequest)>
 }
 
 /// How long to keep saying we are still looking after the current delegate has
-/// answered. Its reply is what starts the legacy sweep, so this has to cover
-/// the sweep's own round trip.
+/// answered. Strictly a UI settle deadline — does NOT seal `LEGACY_SWEEP`.
 #[cfg(target_arch = "wasm32")]
 const DISCOVERY_SETTLE_GRACE_MS: u64 = 6_000;
+
+/// Minimum uninterrupted window after dispatching the hand-rolled legacy sweep
+/// before probing current-delegate liveness to seal `LEGACY_SWEEP` as
+/// `Completed`. Kept longer than both `DISCOVERY_SETTLE_GRACE_MS` (6 s) and
+/// `delegate_migration::wasm_transport::REPLY_TIMEOUT_MS` (10 s) so cold
+/// wasmtime compilation and `GetSiteState` follow-ups finish before sealing.
+#[cfg(target_arch = "wasm32")]
+const LEGACY_SWEEP_COMPLETION_MS: u64 = 15_000;
+
+/// How long to wait for the current-delegate liveness reply after
+/// `LEGACY_SWEEP_COMPLETION_MS` before refusing to seal `LEGACY_SWEEP`.
+#[cfg(target_arch = "wasm32")]
+const LIVENESS_PING_TIMEOUT_MS: u64 = 5_000;
 
 /// Hard stop on the "looking for your sites" state, armed at page load, for the
 /// case where the current delegate never answers at all.
@@ -785,21 +784,52 @@ fn arm_discovery_settle_if_ready() {
         let _ = generation;
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
+            // 1. UI settle deadline (6 s): ends the "Looking for your sites"
+            //    spinner once the normal round-trip window passes, unless a
+            //    known send failure occurred in this round. Does NOT seal
+            //    `LEGACY_SWEEP`.
             gloo_timers::future::sleep(std::time::Duration::from_millis(DISCOVERY_SETTLE_GRACE_MS))
                 .await;
-            if settle_timer_may_fire(generation) {
-                // Only mark the legacy sweep Completed if the socket stayed
-                // connected through the entire grace window (no disconnect
-                // bumped `generation`, and `CONNECTION_STATUS` is still
-                // `Connected`). A sweep with any send failure is also rejected
-                // inside `mark_completed`.
-                if matches!(
+            if settle_timer_may_fire(generation) && !LEGACY_SWEEP.has_send_failure(generation) {
+                state::settle_site_discovery();
+            }
+
+            // 2. Sweep completion check (15 s total + live current-delegate
+            //    reply): prove the socket is still connected AND the node is
+            //    actively answering before sealing `LEGACY_SWEEP` as Completed.
+            //    A half-open TCP stall or suspended tab leaves
+            //    `CONNECTION_STATUS == Connected` while dropping frames, so
+            //    wall-clock time alone must never seal completion.
+            gloo_timers::future::sleep(std::time::Duration::from_millis(
+                LEGACY_SWEEP_COMPLETION_MS.saturating_sub(DISCOVERY_SETTLE_GRACE_MS),
+            ))
+            .await;
+            if !settle_timer_may_fire(generation)
+                || !matches!(
                     &*super::connection::CONNECTION_STATUS.read(),
                     super::connection::ConnectionStatus::Connected
-                ) {
-                    LEGACY_SWEEP.mark_completed(generation);
-                }
-                state::settle_site_discovery();
+                )
+            {
+                return;
+            }
+            let seq_before = current_delegate_reply_seq();
+            // Avoid sending a concurrent `GetPublicKey` if `SECRET_MIGRATION`
+            // is actively awaiting a reply from `current_delegate_key()`; its
+            // own arriving reply will advance `CURRENT_DELEGATE_REPLY_SEQ`.
+            if !super::delegate_migration::wasm_transport::has_pending_for(&current_delegate_key())
+            {
+                request_public_key();
+            }
+            gloo_timers::future::sleep(std::time::Duration::from_millis(LIVENESS_PING_TIMEOUT_MS))
+                .await;
+            if settle_timer_may_fire(generation)
+                && current_delegate_reply_seq() > seq_before
+                && matches!(
+                    &*super::connection::CONNECTION_STATUS.read(),
+                    super::connection::ConnectionStatus::Connected
+                )
+            {
+                LEGACY_SWEEP.mark_completed(generation);
             }
         });
     }
@@ -828,64 +858,40 @@ fn arm_discovery_settle_if_ready() {
 /// transport slot and resets only the secret walk without reopening UI
 /// discovery or re-running an already-completed hand-rolled sweep.
 pub fn reset_legacy_migration_for_reconnect() {
-    match SECRET_MIGRATION.on_disconnect() {
-        DisconnectReset::ResetForRetry => {
-            begin_new_secret_migration_generation();
-            #[cfg(target_arch = "wasm32")]
-            super::delegate_migration::wasm_transport::abort_pending();
-        }
-        DisconnectReset::CapReached => {
-            begin_new_secret_migration_generation();
-            #[cfg(target_arch = "wasm32")]
-            super::delegate_migration::wasm_transport::abort_pending();
-            log(
-                "Delta: delegate secret migration retry cap reached for this page load; \
-                 reload to retry recovery",
-            );
-        }
-        DisconnectReset::NoAction => {}
+    if SECRET_MIGRATION.on_disconnect() {
+        begin_new_secret_migration_generation();
+        #[cfg(target_arch = "wasm32")]
+        super::delegate_migration::wasm_transport::abort_pending();
     }
 
-    match LEGACY_SWEEP.on_disconnect() {
-        DisconnectReset::ResetForRetry => {
-            log(
-                "Delta: connection dropped mid-recovery; will re-probe legacy delegates \
-                 on reconnect",
-            );
-            *CURRENT_KNOWN_SITES_ANSWERED.write() = false;
-            *DISCOVERY_SETTLE_ARMED.write() = false;
-            state::reopen_site_discovery();
+    if LEGACY_SWEEP.on_disconnect() {
+        log(
+            "Delta: connection dropped mid-recovery; will re-probe legacy delegates \
+             on reconnect",
+        );
+        *CURRENT_KNOWN_SITES_ANSWERED.write() = false;
+        *DISCOVERY_SETTLE_ARMED.write() = false;
+        state::reopen_site_discovery();
 
-            // ORDER MATTERS. Start the new round FIRST, so every timer still
-            // sleeping from the previous one is retired before anything new is
-            // armed. Reversed, the fresh fallback below would stamp itself with
-            // the OLD round and retire itself an instant later.
-            //
-            // This is not belt-and-braces. Without it, the grace timer armed
-            // before the socket dropped wakes during the SECOND sweep and
-            // settles it, showing the bare "Welcome to Delta" mid-recovery —
-            // the screen this change removes, in the scenario this function
-            // handles. Note that "settling is idempotent" does NOT cover this:
-            // idempotence says nothing about which round a callback belongs to.
-            begin_new_discovery_generation();
+        // ORDER MATTERS. Start the new round FIRST, so every timer still
+        // sleeping from the previous one is retired before anything new is
+        // armed. Reversed, the fresh fallback below would stamp itself with
+        // the OLD round and retire itself an instant later.
+        //
+        // This is not belt-and-braces. Without it, the grace timer armed
+        // before the socket dropped wakes during the SECOND sweep and
+        // settles it, showing the bare "Welcome to Delta" mid-recovery —
+        // the screen this change removes, in the scenario this function
+        // handles. Note that "settling is idempotent" does NOT cover this:
+        // idempotence says nothing about which round a callback belongs to.
+        begin_new_discovery_generation();
 
-            // The page-load fallback has very likely fired by now, and a
-            // reopened discovery with no deadline would strand the spinner if
-            // the second sweep also fails. Arm a fresh one. Accumulating
-            // fallbacks across a flapping socket is harmless because each is
-            // stamped with its round and all but the current one no-op.
-            arm_discovery_fallback();
-        }
-        DisconnectReset::CapReached => {
-            log("Delta: legacy sweep retry cap reached for this page load; \
-                 reload to retry recovery");
-            // Retire any in-flight timers from the interrupted round and settle
-            // discovery rather than leaving the recovery spinner hanging when
-            // no further automatic sweep will run.
-            begin_new_discovery_generation();
-            state::settle_site_discovery();
-        }
-        DisconnectReset::NoAction => {}
+        // The page-load fallback has very likely fired by now, and a
+        // reopened discovery with no deadline would strand the spinner if
+        // the second sweep also fails. Arm a fresh one. Accumulating
+        // fallbacks across a flapping socket is harmless because each is
+        // stamped with its round and all but the current one no-op.
+        arm_discovery_fallback();
     }
 }
 
@@ -925,6 +931,9 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     continue;
                 }
             };
+            if !is_legacy {
+                note_current_delegate_reply();
+            }
             // Offer the reply to any in-flight `freenet-migrate` round-trip, and
             // then FALL THROUGH to the normal handling regardless.
             //
@@ -1527,25 +1536,52 @@ pub fn start_delegate_secret_migration() {
 
         wasm_bindgen_futures::spawn_local(async move {
             let channel = migration::wasm_transport::WasmChannel::new(generation);
-            let mut markers = migration::wasm_transport::BrowserMarkers::default();
+            let mut markers = migration::wasm_transport::BrowserMarkers;
             let report = migration::run_delegate_migration(
                 &channel,
                 &mut markers,
-                successor,
+                successor.clone(),
                 &lineage,
                 known_prefixes,
             )
             .await;
 
-            // Only seal Completed if no disconnect interrupted this generation.
-            // If the socket dropped mid-walk, `reset_legacy_migration_for_reconnect`
-            // already bumped `SECRET_MIGRATION_GENERATION` and transitioned the
-            // lifecycle out of `InFlight { round: generation }`, so this is a
-            // no-op and the reconnect will retry.
-            let completed = SECRET_MIGRATION.mark_completed(generation);
-            if !completed {
-                log("Delta: delegate secret migration interrupted by disconnect; will retry on reconnect");
+            // Only seal Completed when:
+            // 1. No disconnect interrupted this generation;
+            // 2. The report contains no retryable predecessor or writer faults
+            //    (`report_may_seal_page_load`);
+            // 3. The WebSocket is still `Connected` AND a live post-walk ping
+            //    to the current delegate succeeds (proving the socket was not
+            //    half-open or suspended while every predecessor timed out).
+            if !secret_migration_generation_is_current(generation) {
+                log(
+                    "Delta: delegate secret migration interrupted by disconnect; \
+                     will retry on reconnect",
+                );
                 return;
+            }
+            if migration::report_may_seal_page_load(&report)
+                && matches!(
+                    &*super::connection::CONNECTION_STATUS.read(),
+                    super::connection::ConnectionStatus::Connected
+                )
+            {
+                use migration::DeltaDelegateChannel;
+                let live = matches!(
+                    channel
+                        .request(&successor, delta_core::DelegateRequest::GetPublicKey)
+                        .await,
+                    Ok(Some(_))
+                );
+                if live
+                    && secret_migration_generation_is_current(generation)
+                    && matches!(
+                        &*super::connection::CONNECTION_STATUS.read(),
+                        super::connection::ConnectionStatus::Connected
+                    )
+                {
+                    SECRET_MIGRATION.mark_completed(generation);
+                }
             }
 
             // `imported_total()` under-reports and can read zero for a migration
@@ -2534,18 +2570,17 @@ mod tests {
         );
     }
 
-    /// `fire_legacy_migration` owns its own once-per-page-load latch.
+    /// `fire_legacy_migration` owns its own lifecycle latch against repeat
+    /// dispatch.
     ///
-    /// That placement is load-bearing and easy to lose. Its caller is the
-    /// current delegate's `KnownSites` arm, and `register_delegate()` re-issues
-    /// `load_known_sites()` on every reconnect — so the call site fires more
-    /// than once by design. If the internal `if !already_fired` guard is
-    /// dropped, every reconnect re-dispatches up to 3xN legacy probes.
-    ///
-    /// The latch must also be taken BEFORE the guard, otherwise it never
-    /// latches at all. Both facts are checked inside the function body only,
-    /// and the needles are assembled at runtime, so this test cannot satisfy
-    /// itself via `include_str!`.
+    /// Its caller is the current delegate's `KnownSites` arm, and
+    /// `register_delegate()` re-issues `load_known_sites()` on every reconnect,
+    /// so the call site fires more than once by design. `fire_legacy_migration`
+    /// must claim `LEGACY_SWEEP.try_begin(generation)` BEFORE iterating
+    /// `legacy_sweep_plan()`, and must record send failures on every failure
+    /// path (CBOR serialization, `web_api.send` error, and `WEB_API == None`)
+    /// so a partial dispatch cannot seal as `Completed`. Needles are assembled
+    /// at runtime so this test cannot satisfy itself via `include_str!`.
     #[test]
     fn the_legacy_sweep_latches_itself_against_repeat_dispatch() {
         let src = include_str!("delegate.rs");
@@ -2569,20 +2604,27 @@ mod tests {
             "the lifecycle latch must be claimed before dispatching probes"
         );
         let send_fail = format!("{}{}", "LEGACY_SWEEP.record_send_", "failure(generation)");
-        assert!(
-            body.contains(&send_fail),
-            "send failures must be recorded so a partial dispatch cannot seal as Completed"
+        assert_eq!(
+            body.matches(&send_fail).count(),
+            3,
+            "all three failure branches (CBOR encode, web_api.send Err, WEB_API None) \
+             must record a send failure so a partial dispatch cannot seal as Completed"
         );
     }
 
     /// Pin the wasm-only completion and disconnect wiring that native unit
     /// tests cannot execute directly:
-    /// - `arm_discovery_settle_if_ready` marks `LEGACY_SWEEP` completed only
-    ///   when still connected and in the matching generation;
+    /// - `arm_discovery_settle_if_ready` settles UI after `DISCOVERY_SETTLE_GRACE_MS`
+    ///   (skipping if `has_send_failure`), then waits `LEGACY_SWEEP_COMPLETION_MS`,
+    ///   checks current-delegate liveness, and only then seals `LEGACY_SWEEP`;
     /// - `arm_discovery_fallback` NEVER marks any sweep completed;
-    /// - `start_delegate_secret_migration` claims and completes `SECRET_MIGRATION`;
-    /// - `reset_legacy_migration_for_reconnect` consults both lifecycles and
-    ///   aborts pending `wasm_transport` slots on secret-migration disconnect.
+    /// - `start_delegate_secret_migration` claims `SECRET_MIGRATION` before
+    ///   `spawn_local`, passes `WasmChannel::new(generation)`, gates sealing on
+    ///   `report_may_seal_page_load`, `ConnectionStatus::Connected`, and a live
+    ///   post-walk `GetPublicKey` ping;
+    /// - `reset_legacy_migration_for_reconnect` routes both lifecycles and
+    ///   bumps `SECRET_MIGRATION_GENERATION` + calls `abort_pending()` on
+    ///   secret-migration disconnect.
     #[test]
     fn wasm_sweep_completion_and_disconnect_hooks_are_wired() {
         let src = include_str!("delegate.rs");
@@ -2598,15 +2640,30 @@ mod tests {
         };
 
         let grace = body_of("fn arm_discovery_settle_if_ready()");
+        let ui_sleep = format!("{}{}", "DISCOVERY_SETTLE_", "GRACE_MS");
+        let comp_sleep = format!("{}{}", "LEGACY_SWEEP_", "COMPLETION_MS");
+        let ping_check = format!("{}{}", "current_delegate_reply_", "seq() > seq_before");
         let mark_legacy = format!("{}{}", "LEGACY_SWEEP.mark_", "completed(generation)");
-        let conn_check = format!("{}{}", "ConnectionStatus::", "Connected");
+        let ui_at = grace.find(&ui_sleep).expect("must sleep UI grace window");
+        let comp_at = grace
+            .find(&comp_sleep)
+            .expect("must wait LEGACY_SWEEP_COMPLETION_MS before sealing");
+        let ping_at = grace
+            .find(&ping_check)
+            .expect("must verify current-delegate liveness before sealing LEGACY_SWEEP");
+        let mark_at = grace
+            .find(&mark_legacy)
+            .expect("must seal LEGACY_SWEEP after liveness proof");
         assert!(
-            grace.contains(&mark_legacy),
-            "the grace settle timer must mark LEGACY_SWEEP completed"
+            ui_at < comp_at && comp_at < ping_at && ping_at < mark_at,
+            "UI grace settle, completion window, liveness check, and mark_completed must stay in order"
         );
         assert!(
-            grace.contains(&conn_check),
-            "the grace settle timer must verify ConnectionStatus::Connected before sealing"
+            grace.contains(&format!(
+                "{}{}",
+                "!LEGACY_SWEEP.has_send_", "failure(generation)"
+            )),
+            "UI grace settle must not hide a known send failure"
         );
 
         let fallback = body_of("pub fn arm_discovery_fallback()");
@@ -2617,19 +2674,37 @@ mod tests {
         );
 
         let secret = body_of("pub fn start_delegate_secret_migration()");
-        assert!(
-            secret.contains(&format!(
+        let try_at = secret
+            .find(&format!(
                 "{}{}",
                 "SECRET_MIGRATION.try_", "begin(generation)"
-            )),
-            "start_delegate_secret_migration must claim SECRET_MIGRATION"
-        );
-        assert!(
-            secret.contains(&format!(
+            ))
+            .expect("start_delegate_secret_migration must claim SECRET_MIGRATION");
+        let spawn_at = secret
+            .find(&format!("{}{}", "spawn_", "local("))
+            .expect("start_delegate_secret_migration must spawn async task");
+        let chan_at = secret
+            .find(&format!("{}{}", "WasmChannel::", "new(generation)"))
+            .expect("start_delegate_secret_migration must pass generation to WasmChannel");
+        let gate_at = secret
+            .find(&format!("{}{}", "report_may_seal_", "page_load(&report)"))
+            .expect("start_delegate_secret_migration must check report_may_seal_page_load");
+        let ping_at = secret
+            .find(&format!("{}{}", "DelegateRequest::", "GetPublicKey"))
+            .expect("start_delegate_secret_migration must run a post-walk liveness ping");
+        let seal_at = secret
+            .find(&format!(
                 "{}{}",
                 "SECRET_MIGRATION.mark_", "completed(generation)"
-            )),
-            "start_delegate_secret_migration must mark SECRET_MIGRATION completed after finishing"
+            ))
+            .expect("start_delegate_secret_migration must mark SECRET_MIGRATION completed");
+        assert!(
+            try_at < spawn_at
+                && spawn_at < chan_at
+                && chan_at < gate_at
+                && gate_at < ping_at
+                && ping_at < seal_at,
+            "start_delegate_secret_migration must latch, run walk, check report, verify liveness, then seal"
         );
 
         let reset = body_of("pub fn reset_legacy_migration_for_reconnect()");
@@ -2640,6 +2715,13 @@ mod tests {
         assert!(
             reset.contains(&format!("{}{}", "SECRET_MIGRATION.on_", "disconnect()")),
             "reset must route secret-migration disconnect through SECRET_MIGRATION"
+        );
+        assert!(
+            reset.contains(&format!(
+                "{}{}",
+                "begin_new_secret_migration_", "generation()"
+            )),
+            "reset must bump SECRET_MIGRATION_GENERATION when secret migration is interrupted"
         );
         assert!(
             reset.contains(&format!("{}{}", "wasm_transport::abort_", "pending()")),
@@ -2745,13 +2827,15 @@ mod tests {
 
     #[test]
     fn completed_sweep_is_not_rerun_on_reconnect() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         assert!(lifecycle.try_begin(0));
         assert!(lifecycle.mark_completed(0));
         assert_eq!(lifecycle.phase(), SweepPhase::Completed);
+        // Repeated mark_completed on an already-completed sweep is a no-op.
+        assert!(!lifecycle.mark_completed(0));
 
         // Socket drops after completion: must NOT reset or re-run.
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::NoAction);
+        assert!(!lifecycle.on_disconnect());
         assert_eq!(lifecycle.phase(), SweepPhase::Completed);
         assert!(
             !lifecycle.try_begin(0),
@@ -2761,30 +2845,30 @@ mod tests {
 
     #[test]
     fn interrupted_sweep_is_rerun_on_reconnect() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         assert!(lifecycle.try_begin(0));
         // Duplicate current KnownSites while in-flight must not re-dispatch.
         assert!(!lifecycle.try_begin(0));
 
         // Socket drops mid-sweep (#53 case): MUST reset so reconnect re-runs.
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
+        assert!(lifecycle.on_disconnect());
         assert_eq!(lifecycle.phase(), SweepPhase::Idle);
 
         // Reconnect runs round 1 and finishes cleanly.
         assert!(lifecycle.try_begin(1));
         assert!(lifecycle.mark_completed(1));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::NoAction);
+        assert!(!lifecycle.on_disconnect());
         assert!(!lifecycle.try_begin(1));
     }
 
     #[test]
     fn stale_round_cannot_mark_current_sweep_completed() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         assert!(lifecycle.try_begin(0));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
+        assert!(lifecycle.on_disconnect());
         assert!(lifecycle.try_begin(1));
 
-        // Old grace timer from round 0 wakes during round 1: must NOT seal.
+        // Old timer from round 0 wakes during round 1: must NOT seal.
         assert!(!lifecycle.mark_completed(0));
         assert_eq!(
             lifecycle.phase(),
@@ -2794,25 +2878,42 @@ mod tests {
             }
         );
         // Round 1 is still treated as in-flight if the socket drops again.
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
+        assert!(lifecycle.on_disconnect());
     }
 
     #[test]
     fn send_failure_prevents_marking_sweep_completed() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         assert!(lifecycle.try_begin(0));
+        assert!(!lifecycle.has_send_failure(0));
         lifecycle.record_send_failure(0);
+        assert!(lifecycle.has_send_failure(0));
 
-        // Even if the grace timer fires without a disconnect first, a round
-        // with a send failure must not seal as Completed.
+        // Even if the completion check fires without a disconnect first, a
+        // round with a send failure must not seal as Completed.
         assert!(!lifecycle.mark_completed(0));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
+        assert!(lifecycle.on_disconnect());
         assert!(lifecycle.try_begin(1));
     }
 
     #[test]
+    fn stale_round_send_failure_does_not_poison_current_round() {
+        let lifecycle = SweepLifecycle::new();
+        assert!(lifecycle.try_begin(0));
+        assert!(lifecycle.on_disconnect());
+        assert!(lifecycle.try_begin(1));
+
+        // Late spawn_local send failure from interrupted round 0 arrives while
+        // round 1 is active: must NOT poison round 1.
+        lifecycle.record_send_failure(0);
+        assert!(!lifecycle.has_send_failure(1));
+        assert!(lifecycle.mark_completed(1));
+        assert_eq!(lifecycle.phase(), SweepPhase::Completed);
+    }
+
+    #[test]
     fn idle_sweep_cannot_be_marked_completed() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         // E.g. 90 s fallback fires while node is offline before any sweep ran.
         assert!(!lifecycle.mark_completed(0));
         assert_eq!(lifecycle.phase(), SweepPhase::Idle);
@@ -2820,26 +2921,45 @@ mod tests {
     }
 
     #[test]
-    fn repeated_interruptions_hit_per_page_load_cap() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
-        for round in 0..u64::from(MAX_LEGACY_SWEEPS_PER_LOAD - 1) {
+    fn repeated_interruptions_never_permanently_strand_recovery() {
+        let lifecycle = SweepLifecycle::new();
+        for round in 0..10u64 {
             assert!(lifecycle.try_begin(round));
-            assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
+            assert!(lifecycle.on_disconnect());
+            assert_eq!(lifecycle.phase(), SweepPhase::Idle);
         }
-        // Final allowed dispatch.
-        let last = u64::from(MAX_LEGACY_SWEEPS_PER_LOAD - 1);
-        assert!(lifecycle.try_begin(last));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::CapReached);
-        assert_eq!(lifecycle.phase(), SweepPhase::Capped);
-        assert!(!lifecycle.try_begin(last + 1));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::NoAction);
+        // Once the network stabilizes on attempt 11, recovery still runs and
+        // seals Completed.
+        assert!(lifecycle.try_begin(10));
+        assert!(lifecycle.mark_completed(10));
+        assert!(!lifecycle.on_disconnect());
     }
 
     #[test]
     fn duplicate_disconnect_in_same_teardown_is_a_no_op() {
-        let lifecycle = SweepLifecycle::new(MAX_LEGACY_SWEEPS_PER_LOAD);
+        let lifecycle = SweepLifecycle::new();
         assert!(lifecycle.try_begin(0));
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::ResetForRetry);
-        assert_eq!(lifecycle.on_disconnect(), DisconnectReset::NoAction);
+        assert!(lifecycle.on_disconnect());
+        assert!(!lifecycle.on_disconnect());
+    }
+
+    static SECRET_GEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn secret_migration_generation_invalidates_interrupted_walks() {
+        let _guard = SECRET_GEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let first = current_secret_migration_generation();
+        assert!(secret_migration_generation_is_current(first));
+
+        begin_new_secret_migration_generation();
+        let second = current_secret_migration_generation();
+        assert_ne!(first, second);
+        assert!(
+            !secret_migration_generation_is_current(first),
+            "an interrupted secret-migration walk must see its generation invalidated"
+        );
+        assert!(secret_migration_generation_is_current(second));
     }
 }

@@ -82,13 +82,14 @@ pub fn settle_site_discovery() {
 }
 
 /// Reopen discovery because a NEW search is starting — specifically, a
-/// reconnect that re-runs the legacy sweep.
+/// reconnect that re-runs an interrupted legacy sweep.
 ///
 /// Settling was originally one-way, on the reasoning that a later reconnect
 /// should not put "looking for your sites" back after the user has been shown
-/// the real state. That is wrong when the reconnect genuinely restarts the
-/// search: a socket flap after the grace period leaves the user staring at the
-/// bare "Welcome to Delta" for the entire second sweep — the exact screen
+/// the real state. That is wrong when the reconnect genuinely restarts an
+/// incomplete search: a socket flap after the UI grace period (before the
+/// sweep's completion check sealed it) leaves the user staring at the bare
+/// "Welcome to Delta" for the entire second sweep — the exact screen
 /// freenet/delta#52 is about, in the exact scenario the reconnect path exists
 /// to handle. Reopening is only correct because it is paired with re-arming the
 /// settle timers; reopening without them would strand the spinner.

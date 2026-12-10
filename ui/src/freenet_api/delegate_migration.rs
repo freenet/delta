@@ -1207,6 +1207,44 @@ pub async fn run_delegate_migration<C: DeltaDelegateChannel, M: MigrationMarkerS
     .await
 }
 
+/// Whether `report` represents a clean secret-migration pass that may seal
+/// page-load completion (paired with a live post-walk current-delegate ping).
+///
+/// Every [`PredecessorMigration`] variant is matched explicitly so any future
+/// variant cannot silently seal:
+/// - `Imported`, `NoData`, `AlreadyMigrated`, `Superseded`: settled.
+/// - `Unresponsive { error: None, .. }`: the predecessor's `probe_executable`
+///   preflight returned `Ok(false)` (silence), which is the normal outcome on a
+///   real network node for every historical generation never installed there.
+///   (Callers pair this check with a live post-walk ping to the current
+///   delegate so a half-open socket cannot turn every predecessor silent and
+///   falsely seal.)
+/// - `Unresponsive { error: Some(_), .. }`: an executable predecessor failed a
+///   fetch or transport round-trip; retryable, must NOT seal.
+/// - `WriterUnavailable { .. }`: successor writer failed; must NOT seal.
+/// - `Incomplete { tally, failure, .. }`: may seal only when no item failed or
+///   was withheld (`!tally.retry_may_help()`) and any `failure` was a permanent
+///   per-item rejection (`WriterStage::Item`), not a flush/marker failure.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn report_may_seal_page_load(report: &DelegateMigrationReport) -> bool {
+    use freenet_migrate::{PredecessorMigration, WriterStage};
+    report.predecessors.iter().all(|p| match p {
+        PredecessorMigration::Imported { .. }
+        | PredecessorMigration::NoData { .. }
+        | PredecessorMigration::AlreadyMigrated { .. }
+        | PredecessorMigration::Superseded { .. }
+        | PredecessorMigration::Unresponsive { error: None, .. } => true,
+        PredecessorMigration::Unresponsive { error: Some(_), .. }
+        | PredecessorMigration::WriterUnavailable { .. } => false,
+        PredecessorMigration::Incomplete { tally, failure, .. } => {
+            !tally.retry_may_help()
+                && failure
+                    .as_ref()
+                    .is_none_or(|f| matches!(f.stage, WriterStage::Item))
+        }
+    })
+}
+
 /// Build the library's lineage from Delta's generated `LEGACY_DELEGATES` table.
 ///
 /// The table is `(delegate_key, code_hash)` OLDEST-FIRST, so the slice index is
@@ -1451,12 +1489,15 @@ pub mod correlation {
     /// Expire `slot` if it has not been resolved, waking its awaiter so the
     /// round-trip resolves as `None` (silence) instead of hanging the walk.
     pub fn mark_timed_out(slot: &Slot) {
-        let mut state = slot.borrow_mut();
-        if state.reply.is_some() || state.aborted {
-            return;
-        }
-        state.timed_out = true;
-        if let Some(waker) = state.waker.take() {
+        let waker = {
+            let mut state = slot.borrow_mut();
+            if state.reply.is_some() || state.aborted {
+                return;
+            }
+            state.timed_out = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -1512,9 +1553,13 @@ pub mod correlation {
                 return false;
             };
             let entry = pending.remove(index);
-            let mut slot = entry.slot.borrow_mut();
-            slot.reply = Some(response.clone());
-            if let Some(waker) = slot.waker.take() {
+            let waker = {
+                let mut slot = entry.slot.borrow_mut();
+                slot.reply = Some(response.clone());
+                slot.waker.take()
+            };
+            drop(pending);
+            if let Some(waker) = waker {
                 waker.wake();
             }
             true
@@ -1522,21 +1567,37 @@ pub mod correlation {
 
         /// Abort every parked await (e.g. when the WebSocket drops mid-walk).
         ///
-        /// Drains the registry and wakes every pending waiter so an interrupted
-        /// migration task exits immediately instead of lingering for its 10 s
-        /// per-predecessor timeouts and colliding with the reconnect's walk.
+        /// Drains the registry and wakes every pending waiter (after releasing
+        /// every `RefCell` borrow) so an interrupted migration task exits
+        /// immediately instead of lingering for its 10 s per-predecessor
+        /// timeouts and colliding with the reconnect's walk.
         #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
         pub fn abort_all(&self) {
             let drained: Vec<Pending> = self.pending.borrow_mut().drain(..).collect();
+            let mut wakers = Vec::with_capacity(drained.len());
             for entry in drained {
                 let mut slot = entry.slot.borrow_mut();
                 if slot.reply.is_none() {
                     slot.aborted = true;
                     if let Some(waker) = slot.waker.take() {
-                        waker.wake();
+                        wakers.push(waker);
                     }
                 }
             }
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+
+        /// Whether any live (non-timed-out, non-aborted) await is currently
+        /// parked for `target`.
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        pub fn has_pending_for(&self, target: &DelegateKey) -> bool {
+            let target_bytes = target.bytes();
+            self.pending.borrow().iter().any(|p| {
+                let s = p.slot.borrow();
+                p.target == target_bytes && !s.timed_out && !s.aborted && s.reply.is_none()
+            })
         }
 
         /// How many awaits are parked. Test observability.
@@ -1551,7 +1612,8 @@ pub mod correlation {
         }
     }
 
-    /// Awaits a slot's resolution: `Some(reply)` or `None` on timeout.
+    /// Awaits a slot's resolution: `Some(reply)`, or `None` on timeout or
+    /// disconnect abort.
     pub struct ReplyFuture {
         /// The slot being awaited.
         pub slot: Slot,
@@ -1602,6 +1664,13 @@ pub mod wasm_transport {
 
     thread_local! {
         static REGISTRY: PendingRegistry = const { PendingRegistry::new() };
+        /// Page-lifetime in-memory marker fallback used when `localStorage` is
+        /// unavailable (such as inside the sandboxed gateway iframe). Shared
+        /// across reconnect retries within the same page load so completed
+        /// predecessors are not re-walked and `InProgress { saw_data: true }`
+        /// sticky-data markers survive a mid-walk disconnect.
+        static IN_MEMORY_MARKERS: std::cell::RefCell<BTreeMap<Vec<u8>, MigrationMarker>> =
+            const { std::cell::RefCell::new(BTreeMap::new()) };
     }
 
     /// Offer a delegate response to any waiting migration round-trip.
@@ -1612,6 +1681,12 @@ pub mod wasm_transport {
     /// state by the shipped sweep.
     pub fn offer_response(responding_key: &DelegateKey, response: &DelegateResponse) -> bool {
         REGISTRY.with(|registry| registry.offer(responding_key, response))
+    }
+
+    /// Whether any migration round-trip is currently awaiting a reply from
+    /// `target`.
+    pub fn has_pending_for(target: &DelegateKey) -> bool {
+        REGISTRY.with(|registry| registry.has_pending_for(target))
     }
 
     /// Transport error returned when the WebSocket disconnects mid-walk and
@@ -1697,15 +1772,14 @@ pub mod wasm_transport {
         cb.forget();
     }
 
-    /// `localStorage`-backed marker store, falling back to page memory.
+    /// `localStorage`-backed marker store, falling back to page-lifetime
+    /// thread-local memory ([`IN_MEMORY_MARKERS`]).
     ///
     /// See [`MigrationMarkerStore`] for why markers cannot live in the delegate
     /// (no generic secret-set request, and adding one would re-key it) and what
     /// the page-lifetime fallback costs in the gateway iframe.
     #[derive(Default)]
-    pub struct BrowserMarkers {
-        memory: BTreeMap<Vec<u8>, MigrationMarker>,
-    }
+    pub struct BrowserMarkers;
 
     impl BrowserMarkers {
         fn storage_key(predecessor: &DelegateKey) -> String {
@@ -1731,7 +1805,7 @@ pub mod wasm_transport {
                     _ => MigrationMarker::InProgress { saw_data: false },
                 }));
             }
-            Ok(self.memory.get(predecessor.bytes()).copied())
+            Ok(IN_MEMORY_MARKERS.with(|m| m.borrow().get(predecessor.bytes()).copied()))
         }
 
         fn store(
@@ -1752,7 +1826,9 @@ pub mod wasm_transport {
             {
                 let _ = storage.set_item(&Self::storage_key(predecessor), encoded);
             }
-            self.memory.insert(predecessor.bytes().to_vec(), marker);
+            IN_MEMORY_MARKERS.with(|m| {
+                m.borrow_mut().insert(predecessor.bytes().to_vec(), marker);
+            });
             Ok(())
         }
     }
@@ -3082,16 +3158,290 @@ mod tests {
 
     #[test]
     fn abort_all_wakes_and_marks_pending_slot_aborted() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
         let registry = correlation::PendingRegistry::new();
-        let target = diff::delegate_key([0x77; 32]);
-        let slot = registry
-            .register(&target, &DelegateRequest::GetPublicKey)
+        let target_a = diff::delegate_key([0x77; 32]);
+        let target_b = diff::delegate_key([0x78; 32]);
+        let slot_a = registry
+            .register(&target_a, &DelegateRequest::GetPublicKey)
             .expect("protocol");
-        assert_eq!(registry.pending_len(), 1);
+        let slot_b = registry
+            .register(&target_b, &DelegateRequest::GetKnownSites)
+            .expect("protocol");
+        assert_eq!(registry.pending_len(), 2);
+        assert!(registry.has_pending_for(&target_a));
+
+        // Poll both futures FIRST so their wakers are actually parked in the
+        // slots — without polling first, `abort_all()` never exercises
+        // `waker.wake()`.
+        let counter_a = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let counter_b = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker_a = Waker::from(counter_a.clone());
+        let waker_b = Waker::from(counter_b.clone());
+        let mut fut_a = correlation::ReplyFuture {
+            slot: slot_a.clone(),
+        };
+        let mut fut_b = correlation::ReplyFuture {
+            slot: slot_b.clone(),
+        };
+        assert!(matches!(
+            Pin::new(&mut fut_a).poll(&mut Context::from_waker(&waker_a)),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut fut_b).poll(&mut Context::from_waker(&waker_b)),
+            Poll::Pending
+        ));
 
         registry.abort_all();
         assert_eq!(registry.pending_len(), 0);
-        assert!(correlation::is_aborted(&slot));
-        assert!(diff::block_on(correlation::ReplyFuture { slot }).is_none());
+        assert!(!registry.has_pending_for(&target_a));
+        assert!(correlation::is_aborted(&slot_a));
+        assert!(correlation::is_aborted(&slot_b));
+        assert_eq!(
+            counter_a.0.load(Ordering::SeqCst),
+            1,
+            "abort_all must wake parked waiter A"
+        );
+        assert_eq!(
+            counter_b.0.load(Ordering::SeqCst),
+            1,
+            "abort_all must wake parked waiter B"
+        );
+
+        // Late timeout or late reply after abort must be harmless no-ops.
+        correlation::mark_timed_out(&slot_a);
+        assert!(!registry.offer(&target_b, &DelegateResponse::KnownSites(Vec::new())));
+
+        assert!(matches!(
+            Pin::new(&mut fut_a).poll(&mut Context::from_waker(&waker_a)),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(
+            Pin::new(&mut fut_b).poll(&mut Context::from_waker(&waker_b)),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn report_may_seal_page_load_rejects_retryable_and_accepts_uninstalled() {
+        use freenet_migrate::{ImportTally, PredecessorMigration, WriterFailure, WriterStage};
+
+        let key = diff::delegate_key([0x55; 32]);
+        let make_report = |predecessors| DelegateMigrationReport { predecessors };
+
+        // Healthy run where uninstalled generations timed out cleanly (error: None).
+        assert!(report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::Imported {
+                key: key.clone(),
+                generation: 9,
+                tally: ImportTally::default(),
+            },
+            PredecessorMigration::NoData {
+                key: key.clone(),
+                generation: 8,
+            },
+            PredecessorMigration::AlreadyMigrated {
+                key: key.clone(),
+                generation: 7,
+            },
+            PredecessorMigration::Unresponsive {
+                key: key.clone(),
+                generation: 6,
+                error: None,
+            },
+        ])));
+
+        // Executable predecessor whose export sub-request failed or timed out
+        // carries `error: Some(...)` — MUST NOT seal.
+        assert!(!report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::Unresponsive {
+                key: key.clone(),
+                generation: 9,
+                error: Some("NoReply(\"GetSigningKey\")".into()),
+            },
+        ])));
+
+        // Successor writer unavailable — MUST NOT seal.
+        assert!(!report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::WriterUnavailable {
+                key: key.clone(),
+                generation: 9,
+                failure: WriterFailure {
+                    stage: WriterStage::ReadMarker,
+                    error: "transport".into(),
+                },
+            },
+        ])));
+
+        // Incomplete with a retryable item failure — MUST NOT seal.
+        assert!(!report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::Incomplete {
+                key: key.clone(),
+                generation: 9,
+                tally: ImportTally {
+                    failed: 1,
+                    ..ImportTally::default()
+                },
+                failure: Some(WriterFailure {
+                    stage: WriterStage::Item,
+                    error: "NoAck".into(),
+                }),
+            },
+        ])));
+
+        // Incomplete with a flush/marker failure even if item tally is clean — MUST NOT seal.
+        assert!(!report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::Incomplete {
+                key: key.clone(),
+                generation: 9,
+                tally: ImportTally::default(),
+                failure: Some(WriterFailure {
+                    stage: WriterStage::CompleteMarker,
+                    error: "marker failed".into(),
+                }),
+            },
+        ])));
+
+        // Incomplete whose ONLY blemish is a permanent item rejection (will
+        // never succeed on retry) — may seal so it doesn't spin forever.
+        assert!(report_may_seal_page_load(&make_report(vec![
+            PredecessorMigration::Incomplete {
+                key,
+                generation: 9,
+                tally: ImportTally {
+                    rejected: 1,
+                    ..ImportTally::default()
+                },
+                failure: Some(WriterFailure {
+                    stage: WriterStage::Item,
+                    error: "malformed".into(),
+                }),
+            },
+        ])));
+    }
+
+    #[test]
+    fn mid_walk_transport_disconnect_does_not_seal_interrupted_predecessor() {
+        struct DisconnectAfterFirstProbe {
+            calls: std::cell::Cell<usize>,
+            pred_key: DelegateKey,
+        }
+
+        impl DeltaDelegateChannel for DisconnectAfterFirstProbe {
+            type Error = &'static str;
+
+            async fn request(
+                &self,
+                target: &DelegateKey,
+                request: DelegateRequest,
+            ) -> Result<Option<DelegateResponse>, Self::Error> {
+                let n = self.calls.get();
+                self.calls.set(n + 1);
+                if n == 0
+                    && target == &self.pred_key
+                    && matches!(request, DelegateRequest::GetPublicKey)
+                {
+                    // Predecessor proves executable, then socket disconnects
+                    // before fetch_secrets finishes.
+                    return Ok(Some(DelegateResponse::Error(
+                        correlation::ERR_NO_SIGNING_KEY.into(),
+                    )));
+                }
+                Err("disconnected")
+            }
+        }
+
+        let successor = diff::delegate_key([0x99; 32]);
+        let pred_v10 = diff::delegate_key([0x88; 32]);
+        let pred_v9 = diff::delegate_key([0x87; 32]);
+        let lineage = vec![
+            DelegateLineageEntry {
+                generation: 8,
+                code_hash: [0x87; 32],
+                delegate_key: [0x87; 32],
+                irregular_key: false,
+                note: "v9",
+            },
+            DelegateLineageEntry {
+                generation: 9,
+                code_hash: [0x88; 32],
+                delegate_key: [0x88; 32],
+                irregular_key: false,
+                note: "v10",
+            },
+        ];
+
+        let channel = DisconnectAfterFirstProbe {
+            calls: std::cell::Cell::new(0),
+            pred_key: pred_v10.clone(),
+        };
+        let mut markers = diff::MemoryMarkers::default();
+        let report = diff::block_on(run_delegate_migration(
+            &channel,
+            &mut markers,
+            successor,
+            &lineage,
+            Vec::new(),
+        ));
+
+        assert!(
+            !report_may_seal_page_load(&report),
+            "a walk aborted by transport disconnect must NOT seal page-load completion"
+        );
+        assert!(
+            markers.load(&pred_v10).unwrap().is_none(),
+            "interrupted predecessor must not earn a Done marker"
+        );
+        assert!(
+            markers.load(&pred_v9).unwrap().is_none(),
+            "unreached predecessor after disconnect must not earn a Done marker"
+        );
+    }
+
+    /// `wasm_transport::WasmChannel` is wasm-only; pin that `request` checks
+    /// `secret_migration_generation_is_current` before registering/sending and
+    /// after `.await`, and checks `correlation::is_aborted(&slot)`, and that
+    /// `BrowserMarkers` uses the thread-local `IN_MEMORY_MARKERS`.
+    #[test]
+    fn wasm_transport_disconnect_and_page_lifetime_markers_are_wired() {
+        let src = include_str!("delegate_migration.rs");
+        let prod = &src[..src
+            .find(&format!("{}{}", "#[cfg(test)]\nmod ", "tests"))
+            .expect("test module marker")];
+        let wasm_mod = prod
+            .split("pub mod wasm_transport {")
+            .nth(1)
+            .expect("wasm_transport module must exist");
+
+        let gen_check = format!(
+            "{}{}",
+            "secret_migration_generation_is_", "current(generation)"
+        );
+        assert_eq!(
+            wasm_mod.matches(&gen_check).count(),
+            2,
+            "WasmChannel::request must check secret_migration_generation_is_current both before sending and after awaiting"
+        );
+        assert!(
+            wasm_mod.contains(&format!("{}{}", "correlation::is_", "aborted(&slot)")),
+            "WasmChannel::request must treat an aborted slot as ChannelDisconnected"
+        );
+        assert!(
+            wasm_mod.contains(&format!("{}{}", "IN_MEMORY_", "MARKERS.with(")),
+            "BrowserMarkers must persist in-memory fallback markers across retries via thread_local IN_MEMORY_MARKERS"
+        );
     }
 }

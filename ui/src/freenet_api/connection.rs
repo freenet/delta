@@ -25,6 +25,30 @@ pub(crate) const RECONNECT_BASE_DELAY_MS: u32 = 2_000;
 /// Upper bound on reconnect backoff delay (ms).
 pub(crate) const RECONNECT_MAX_DELAY_MS: u32 = 60_000;
 
+/// How long a WebSocket must remain open and current before resetting
+/// [`RECONNECT_BACKOFF`]. Resetting immediately in `on_open` defeats backoff
+/// against a flapping node that accepts the handshake and drops 1–2 s later.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const RECONNECT_BACKOFF_RESET_STABLE_MS: u64 = 10_000;
+
+/// Monotonic id of the active WebSocket connection.
+///
+/// Every `WebApi::start` callback and stability timer stamps itself with the
+/// generation it was created for so a late `onclose`/`onerror` from a dropped
+/// `WebApi` cannot clobber a newer socket's `CONNECTION_STATUS`, abort its
+/// migration sweeps, or trigger a spurious reconnect loop.
+static CONNECTION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn begin_new_connection_generation() -> u64 {
+    CONNECTION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn is_current_connection_generation(generation: u64) -> bool {
+    generation == CONNECTION_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Compute the reconnect delay in milliseconds for zero-based `attempt`
 /// with equal jitter driven by `jitter_unit` in `[0.0, 1.0]`.
 ///
@@ -85,6 +109,13 @@ impl ReconnectBackoff {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_attempts(attempts: u32) -> Self {
+        Self {
+            attempts: std::sync::atomic::AtomicU32::new(attempts),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn attempts(&self) -> u32 {
         self.attempts.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -112,9 +143,12 @@ fn schedule_reconnect() {
     *RECONNECT_PENDING.write() = true;
 
     let delay_ms = RECONNECT_BACKOFF.next_delay_ms(js_sys::Math::random());
+    web_sys::console::log_1(
+        &format!("Delta: scheduling WebSocket reconnect in {delay_ms} ms").into(),
+    );
 
-    use wasm_bindgen::prelude::*;
-    let cb = Closure::<dyn Fn()>::new(|| {
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::sleep(std::time::Duration::from_millis(u64::from(delay_ms))).await;
         *RECONNECT_PENDING.write() = false;
         // Skip if the user has already manually reconnected (e.g.
         // by triggering a hash navigation that fires
@@ -129,24 +163,6 @@ fn schedule_reconnect() {
         web_sys::console::log_1(&"Delta: attempting WebSocket reconnect".into());
         connect_to_freenet();
     });
-    let scheduled = web_sys::window()
-        .and_then(|window| {
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    cb.as_ref().unchecked_ref(),
-                    delay_ms as i32,
-                )
-                .ok()
-        })
-        .is_some();
-    if scheduled {
-        web_sys::console::log_1(
-            &format!("Delta: scheduling WebSocket reconnect in {delay_ms} ms").into(),
-        );
-        cb.forget();
-    } else {
-        *RECONNECT_PENDING.write() = false;
-    }
 }
 
 /// Connect to the Freenet node's WebSocket API.
@@ -174,6 +190,8 @@ pub fn connect_to_freenet() {
             return;
         }
 
+        let conn_gen = begin_new_connection_generation();
+
         let websocket = match web_sys::WebSocket::new(&ws_url) {
             Ok(ws) => ws,
             Err(e) => {
@@ -196,28 +214,34 @@ pub fn connect_to_freenet() {
 
         let web_api = WebApi::start(
             websocket,
-            move |result| match result {
-                Ok(response) => super::operations::handle_response(response),
-                Err(e) => {
-                    let msg = format!("Delta: API error: {e:?}");
-                    let truncated = truncate_for_log(&msg, 200);
-                    web_sys::console::error_1(&truncated.as_ref().into());
-                    // If a GET timed out, try restoring from delegate backup
-                    if msg.contains("GET operation timed out") {
-                        super::operations::handle_get_timeout(&msg);
+            move |result| {
+                if !is_current_connection_generation(conn_gen) {
+                    return;
+                }
+                match result {
+                    Ok(response) => super::operations::handle_response(response),
+                    Err(e) => {
+                        let msg = format!("Delta: API error: {e:?}");
+                        let truncated = truncate_for_log(&msg, 200);
+                        web_sys::console::error_1(&truncated.as_ref().into());
+                        // If a GET timed out, try restoring from delegate backup
+                        if msg.contains("GET operation timed out") {
+                            super::operations::handle_get_timeout(&msg);
+                        }
                     }
                 }
             },
             move |error| {
+                if !is_current_connection_generation(conn_gen) {
+                    return;
+                }
                 let msg = error.to_string();
                 let truncated = format!("Delta: connection error: {}", truncate_for_log(&msg, 200));
                 web_sys::console::error_1(&truncated.into());
                 *CONNECTION_STATUS.write() =
                     ConnectionStatus::Error("Connection failed".to_string());
-                // The legacy sweep is fire-once per page load, so a socket that
-                // dies after it was dispatched but before its replies return
-                // would otherwise strand discovery until a full reload. Let the
-                // reconnect re-probe (#52).
+                // Reset any interrupted legacy sweep so the reconnect re-probes,
+                // while leaving a completed sweep alone (#53, #57).
                 super::delegate::reset_legacy_migration_for_reconnect();
                 // Schedule a reconnect attempt with exponential backoff and
                 // jitter. Without this, the WebSocket stays dead until the
@@ -228,9 +252,25 @@ pub fn connect_to_freenet() {
                 schedule_reconnect();
             },
             move || {
+                if !is_current_connection_generation(conn_gen) {
+                    return;
+                }
                 web_sys::console::log_1(&"Delta: connected to Freenet".into());
-                RECONNECT_BACKOFF.reset();
                 *CONNECTION_STATUS.write() = ConnectionStatus::Connected;
+                // Reset backoff only after the connection stays up across a
+                // short stability window so a flapping node that accepts the
+                // WebSocket handshake and drops seconds later still backs off.
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::sleep(std::time::Duration::from_millis(
+                        RECONNECT_BACKOFF_RESET_STABLE_MS,
+                    ))
+                    .await;
+                    if is_current_connection_generation(conn_gen)
+                        && matches!(&*CONNECTION_STATUS.read(), ConnectionStatus::Connected)
+                    {
+                        RECONNECT_BACKOFF.reset();
+                    }
+                });
                 // Register delegate — hash replay happens after known sites load
                 super::delegate::register_delegate();
             },
@@ -353,9 +393,10 @@ mod tests {
         );
     }
 
-    /// The legacy sweep is fire-once per page load. If the socket dies after
-    /// dispatch but before the replies land, nothing re-probes and a returning
-    /// user is stranded until a full reload.
+    /// If the socket dies after dispatch but before the sweep finishes,
+    /// `reset_legacy_migration_for_reconnect` resets the interrupted sweep so
+    /// the reconnect re-probes (#53), while leaving a completed sweep alone
+    /// (#57).
     #[test]
     fn a_dropped_socket_allows_the_legacy_sweep_to_run_again() {
         let src = include_str!("connection.rs");
@@ -363,8 +404,8 @@ mod tests {
         let needle = format!("{}{}", "reset_legacy_migration_", "for_reconnect()");
         assert!(
             src.contains(&needle),
-            "the connection error handler must clear the fire-once sweep flag \
-             so the reconnect re-probes the legacy delegates"
+            "the connection error handler must reset an interrupted sweep so \
+             the reconnect re-probes the legacy delegates"
         );
     }
 
@@ -431,70 +472,138 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_handles_extreme_attempts_and_non_finite_jitter() {
-        use super::{reconnect_delay_ms, RECONNECT_MAX_DELAY_MS};
+        use super::{reconnect_delay_ms, ReconnectBackoff, RECONNECT_MAX_DELAY_MS};
 
         let max_low = RECONNECT_MAX_DELAY_MS / 2;
+        let max_mid = reconnect_delay_ms(u32::MAX, 0.5);
         for attempt in [30u32, 31, 64, 1_000, u32::MAX] {
-            for jitter in [0.0, 0.5, 1.0, -10.0, 10.0, f64::NAN, f64::INFINITY] {
+            for jitter in [
+                0.0,
+                0.5,
+                1.0,
+                -10.0,
+                10.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
                 let d = reconnect_delay_ms(attempt, jitter);
                 assert!(
                     (max_low..=RECONNECT_MAX_DELAY_MS).contains(&d),
                     "attempt={attempt}, jitter={jitter}: got {d} outside [{max_low}, {RECONNECT_MAX_DELAY_MS}]"
                 );
+                if !jitter.is_finite() {
+                    assert_eq!(
+                        d, max_mid,
+                        "non-finite jitter {jitter} must fall back to the 0.5 midpoint"
+                    );
+                }
             }
         }
+
+        // Counter saturates at u32::MAX rather than wrapping back to 0.
+        let saturated = ReconnectBackoff::with_attempts(u32::MAX);
+        assert_eq!(saturated.next_delay_ms(1.0), RECONNECT_MAX_DELAY_MS);
+        assert_eq!(saturated.attempts(), u32::MAX);
     }
 
-    /// `schedule_reconnect` and the `on_open` callback are wasm-only; pin that
-    /// `schedule_reconnect` checks `RECONNECT_PENDING` before advancing
-    /// `RECONNECT_BACKOFF`, does not hardcode a 2 s timeout, and `on_open`
-    /// resets `RECONNECT_BACKOFF`.
+    static CONNECTION_GEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn connection_generation_retires_superseded_sockets() {
+        use super::{begin_new_connection_generation, is_current_connection_generation};
+
+        let _guard = CONNECTION_GEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let first = begin_new_connection_generation();
+        assert!(is_current_connection_generation(first));
+
+        let second = begin_new_connection_generation();
+        assert_ne!(first, second);
+        assert!(
+            !is_current_connection_generation(first),
+            "a superseded socket's callbacks must be ignored once a new socket starts"
+        );
+        assert!(is_current_connection_generation(second));
+    }
+
+    /// `schedule_reconnect` and `connect_to_freenet` are wasm-only; pin that:
+    /// - `schedule_reconnect` guards `RECONNECT_PENDING` before advancing
+    ///   `RECONNECT_BACKOFF`, sleeps for `delay_ms`, and has no hardcoded 2 s
+    ///   delay;
+    /// - all three `WebApi::start` callbacks guard on `conn_gen`;
+    /// - `RECONNECT_BACKOFF.reset()` lives inside the `on_open` closure body
+    ///   behind the stability timer and `conn_gen` + `Connected` checks.
     #[test]
     fn schedule_reconnect_uses_backoff_and_resets_on_open() {
         let src = include_str!("connection.rs");
         let prod = &src[..src
             .find(&format!("{}{}", "#[cfg(test)]\nmod ", "tests"))
             .expect("test module marker")];
+        let body_of = |sig: &str| -> &str {
+            let rest = prod
+                .split(sig)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{sig} must exist"));
+            &rest[..rest.find("\n}\n").expect("brace-bounded body")]
+        };
 
-        let sched = prod
-            .split("fn schedule_reconnect()")
-            .nth(1)
-            .expect("schedule_reconnect must exist");
-        let sched = &sched[..sched.find("\n}\n").expect("brace-bounded body")];
-
+        let sched = body_of("fn schedule_reconnect()");
         let pending_guard = format!("{}{}", "if *RECONNECT_", "PENDING.read()");
         let next_delay = format!("{}{}", "RECONNECT_BACKOFF.next_", "delay_ms(");
+        let sleep_delay = format!("{}{}", "Duration::from_millis(u64::from(delay_", "ms))");
         let pending_at = sched
             .find(&pending_guard)
             .expect("schedule_reconnect must keep the RECONNECT_PENDING guard");
         let delay_at = sched
             .find(&next_delay)
             .expect("schedule_reconnect must compute delay from RECONNECT_BACKOFF");
+        let sleep_at = sched
+            .find(&sleep_delay)
+            .expect("schedule_reconnect must pass delay_ms to the reconnect sleep");
         assert!(
-            pending_at < delay_at,
-            "RECONNECT_PENDING guard must precede advancing RECONNECT_BACKOFF so \
-             duplicate error callbacks in one teardown do not double-increment backoff"
+            pending_at < delay_at && delay_at < sleep_at,
+            "RECONNECT_PENDING guard must precede advancing RECONNECT_BACKOFF, \
+             which must precede sleeping for delay_ms"
         );
         assert!(
-            !sched.contains("2_000"),
-            "schedule_reconnect must not hardcode a 2_000 ms timeout"
+            !sched.contains("2_000") && !sched.contains("2000"),
+            "schedule_reconnect must not hardcode a 2 s timeout"
         );
 
-        let reset_call = format!("{}{}", "RECONNECT_BACKOFF.", "reset()");
-        let connect_fn = prod
-            .split("pub fn connect_to_freenet()")
-            .nth(1)
-            .expect("connect_to_freenet must exist");
-        let connected_marker = format!("{}{}", "ConnectionStatus::", "Connected;");
-        let connected_at = connect_fn
-            .find(&connected_marker)
-            .expect("on_open must set ConnectionStatus::Connected");
-        let reset_at = connect_fn
-            .find(&reset_call)
-            .expect("on_open must reset RECONNECT_BACKOFF on a successful connect");
+        let connect_fn = body_of("pub fn connect_to_freenet()");
+        let gen_guard = format!("{}{}", "is_current_connection_", "generation(conn_gen)");
         assert!(
-            reset_at > connected_at.saturating_sub(200),
-            "RECONNECT_BACKOFF.reset() must live in the on_open connected callback"
+            connect_fn.matches(&gen_guard).count() >= 4,
+            "all three WebApi::start callbacks plus the stability timer must guard on conn_gen"
+        );
+
+        // Extract the exact `on_open` closure (`move || { ... },`).
+        let on_open_rest = connect_fn
+            .split(&format!("{}{}", "move || ", "{"))
+            .nth(1)
+            .expect("WebApi::start must pass an on_open closure");
+        let on_open = &on_open_rest[..on_open_rest
+            .find("\n            },")
+            .expect("on_open closure must close cleanly")];
+
+        let stable_sleep = format!("{}{}", "RECONNECT_BACKOFF_RESET_", "STABLE_MS");
+        let reset_call = format!("{}{}", "RECONNECT_BACKOFF.", "reset()");
+        let sleep_at = on_open
+            .find(&stable_sleep)
+            .expect("on_open must wait RECONNECT_BACKOFF_RESET_STABLE_MS before resetting backoff");
+        let reset_at = on_open
+            .find(&reset_call)
+            .expect("on_open must call RECONNECT_BACKOFF.reset()");
+        assert!(
+            sleep_at < reset_at,
+            "RECONNECT_BACKOFF.reset() must occur AFTER the stability sleep inside on_open"
+        );
+        assert_eq!(
+            prod.matches(&reset_call).count(),
+            1,
+            "RECONNECT_BACKOFF.reset() must only be called from on_open's stability timer"
         );
     }
 }
