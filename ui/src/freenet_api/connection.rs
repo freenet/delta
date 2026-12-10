@@ -25,11 +25,12 @@ pub(crate) const RECONNECT_BASE_DELAY_MS: u32 = 2_000;
 /// Upper bound on reconnect backoff delay (ms).
 pub(crate) const RECONNECT_MAX_DELAY_MS: u32 = 60_000;
 
-/// How long a WebSocket must remain open and current before resetting
-/// [`RECONNECT_BACKOFF`]. Resetting immediately in `on_open` defeats backoff
-/// against a flapping node that accepts the handshake and drops 1–2 s later.
+/// How long a WebSocket must remain open, current, and have received at least
+/// one inbound message before resetting [`RECONNECT_BACKOFF`]. Kept strictly
+/// above `LEGACY_SWEEP`'s 15 s + 10 s = 25 s completion horizon so a node that
+/// accepts the handshake and drops before recovery seals keeps backing off.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-const RECONNECT_BACKOFF_RESET_STABLE_MS: u64 = 10_000;
+const RECONNECT_BACKOFF_RESET_STABLE_MS: u64 = 30_000;
 
 /// Monotonic id of the active WebSocket connection.
 ///
@@ -39,14 +40,31 @@ const RECONNECT_BACKOFF_RESET_STABLE_MS: u64 = 10_000;
 /// migration sweeps, or trigger a spurious reconnect loop.
 static CONNECTION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the current `CONNECTION_GENERATION` has received at least one
+/// inbound frame from the node. Prevents a half-open socket or suspended tab
+/// from resetting `RECONNECT_BACKOFF` on wall-clock time alone.
+static CONNECTION_SAW_RESPONSE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn begin_new_connection_generation() -> u64 {
+    CONNECTION_SAW_RESPONSE.store(false, std::sync::atomic::Ordering::SeqCst);
     CONNECTION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn is_current_connection_generation(generation: u64) -> bool {
     generation == CONNECTION_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn note_connection_response() {
+    CONNECTION_SAW_RESPONSE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn connection_saw_response() -> bool {
+    CONNECTION_SAW_RESPONSE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Compute the reconnect delay in milliseconds for zero-based `attempt`
@@ -212,12 +230,14 @@ pub fn connect_to_freenet() {
             }
         };
 
+        let ws_for_error = websocket.clone();
         let web_api = WebApi::start(
             websocket,
             move |result| {
                 if !is_current_connection_generation(conn_gen) {
                     return;
                 }
+                note_connection_response();
                 match result {
                     Ok(response) => super::operations::handle_response(response),
                     Err(e) => {
@@ -238,6 +258,18 @@ pub fn connect_to_freenet() {
                 let msg = error.to_string();
                 let truncated = format!("Delta: connection error: {}", truncate_for_log(&msg, 200));
                 web_sys::console::error_1(&truncated.into());
+                // `freenet-stdlib`'s `WebApi` also invokes `error_handler` on
+                // non-disconnect errors (decode/reassembly failures, chunk-cap
+                // rejections, or a `send()` while still `CONNECTING`). Do not
+                // tear down migrations or schedule a reconnect while the
+                // underlying WebSocket is still `OPEN` or `CONNECTING` — an
+                // actual close always fires `onclose` with `CLOSED`.
+                let ready_state = ws_for_error.ready_state();
+                if ready_state == web_sys::WebSocket::OPEN
+                    || ready_state == web_sys::WebSocket::CONNECTING
+                {
+                    return;
+                }
                 *CONNECTION_STATUS.write() =
                     ConnectionStatus::Error("Connection failed".to_string());
                 // Reset any interrupted legacy sweep so the reconnect re-probes,
@@ -258,14 +290,15 @@ pub fn connect_to_freenet() {
                 web_sys::console::log_1(&"Delta: connected to Freenet".into());
                 *CONNECTION_STATUS.write() = ConnectionStatus::Connected;
                 // Reset backoff only after the connection stays up across a
-                // short stability window so a flapping node that accepts the
-                // WebSocket handshake and drops seconds later still backs off.
+                // stability window exceeding `LEGACY_SWEEP`'s sealing horizon
+                // AND has received at least one inbound frame from the node.
                 wasm_bindgen_futures::spawn_local(async move {
                     gloo_timers::future::sleep(std::time::Duration::from_millis(
                         RECONNECT_BACKOFF_RESET_STABLE_MS,
                     ))
                     .await;
                     if is_current_connection_generation(conn_gen)
+                        && connection_saw_response()
                         && matches!(&*CONNECTION_STATUS.read(), ConnectionStatus::Connected)
                     {
                         RECONNECT_BACKOFF.reset();
@@ -475,7 +508,6 @@ mod tests {
         use super::{reconnect_delay_ms, ReconnectBackoff, RECONNECT_MAX_DELAY_MS};
 
         let max_low = RECONNECT_MAX_DELAY_MS / 2;
-        let max_mid = reconnect_delay_ms(u32::MAX, 0.5);
         for attempt in [30u32, 31, 64, 1_000, u32::MAX] {
             for jitter in [
                 0.0,
@@ -494,8 +526,8 @@ mod tests {
                 );
                 if !jitter.is_finite() {
                     assert_eq!(
-                        d, max_mid,
-                        "non-finite jitter {jitter} must fall back to the 0.5 midpoint"
+                        d, 45_000,
+                        "non-finite jitter {jitter} must fall back to the 0.5 midpoint (45 000 ms)"
                     );
                 }
             }
@@ -511,16 +543,24 @@ mod tests {
 
     #[test]
     fn connection_generation_retires_superseded_sockets() {
-        use super::{begin_new_connection_generation, is_current_connection_generation};
+        use super::{
+            begin_new_connection_generation, connection_saw_response,
+            is_current_connection_generation, note_connection_response,
+        };
 
         let _guard = CONNECTION_GEN_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let first = begin_new_connection_generation();
         assert!(is_current_connection_generation(first));
+        assert!(!connection_saw_response());
+
+        note_connection_response();
+        assert!(connection_saw_response());
 
         let second = begin_new_connection_generation();
         assert_ne!(first, second);
+        assert!(!connection_saw_response());
         assert!(
             !is_current_connection_generation(first),
             "a superseded socket's callbacks must be ignored once a new socket starts"
@@ -532,9 +572,13 @@ mod tests {
     /// - `schedule_reconnect` guards `RECONNECT_PENDING` before advancing
     ///   `RECONNECT_BACKOFF`, sleeps for `delay_ms`, and has no hardcoded 2 s
     ///   delay;
-    /// - all three `WebApi::start` callbacks guard on `conn_gen`;
+    /// - `connect_to_freenet` calls `begin_new_connection_generation()`,
+    ///   guards all three `WebApi::start` callbacks on `conn_gen`, ignores
+    ///   non-disconnect errors while `OPEN`/`CONNECTING`, and records inbound
+    ///   traffic with `note_connection_response()`;
     /// - `RECONNECT_BACKOFF.reset()` lives inside the `on_open` closure body
-    ///   behind the stability timer and `conn_gen` + `Connected` checks.
+    ///   behind the stability timer AND post-sleep `conn_gen`,
+    ///   `connection_saw_response()`, and `ConnectionStatus::Connected` checks.
     #[test]
     fn schedule_reconnect_uses_backoff_and_resets_on_open() {
         let src = include_str!("connection.rs");
@@ -573,6 +617,19 @@ mod tests {
         );
 
         let connect_fn = body_of("pub fn connect_to_freenet()");
+        assert!(
+            connect_fn.contains(&format!("{}{}", "begin_new_connection_", "generation()")),
+            "connect_to_freenet must advance CONNECTION_GENERATION"
+        );
+        assert!(
+            connect_fn.contains(&format!("{}{}", "note_connection_", "response()")),
+            "on_response must record inbound frames for backoff stability"
+        );
+        assert!(
+            connect_fn.contains(&format!("{}{}", "web_sys::WebSocket::", "OPEN"))
+                && connect_fn.contains(&format!("{}{}", "web_sys::WebSocket::", "CONNECTING")),
+            "on_error must ignore non-disconnect WebApi errors while OPEN or CONNECTING"
+        );
         let gen_guard = format!("{}{}", "is_current_connection_", "generation(conn_gen)");
         assert!(
             connect_fn.matches(&gen_guard).count() >= 4,
@@ -599,6 +656,19 @@ mod tests {
         assert!(
             sleep_at < reset_at,
             "RECONNECT_BACKOFF.reset() must occur AFTER the stability sleep inside on_open"
+        );
+        let post_sleep = &on_open[sleep_at..reset_at];
+        assert!(
+            post_sleep.contains(&gen_guard),
+            "on_open must re-check is_current_connection_generation(conn_gen) after the stability sleep"
+        );
+        assert!(
+            post_sleep.contains(&format!("{}{}", "connection_saw_", "response()")),
+            "on_open must require connection_saw_response() before resetting backoff"
+        );
+        assert!(
+            post_sleep.contains(&format!("{}{}", "ConnectionStatus::", "Connected")),
+            "on_open must re-check ConnectionStatus::Connected after the stability sleep"
         );
         assert_eq!(
             prod.matches(&reset_call).count(),

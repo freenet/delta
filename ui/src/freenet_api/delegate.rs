@@ -220,6 +220,25 @@ fn note_current_delegate_reply() {
     CURRENT_DELEGATE_REPLY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Bitmask of legacy delegate generation indices (bit `g` for `g < 64`) that
+/// actually answered at least one request in this page load. Passed into
+/// `delegate_migration::report_may_seal_page_load` so a generation proved
+/// installed on this node cannot silently seal `SECRET_MIGRATION` if its
+/// `probe_executable` timed out under congestion.
+static OBSERVED_LEGACY_GENERATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn note_observed_legacy_generation(generation: usize) {
+    if let Some(bit) = 1u64.checked_shl(generation as u32) {
+        OBSERVED_LEGACY_GENERATIONS.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn observed_legacy_generations_mask() -> u64 {
+    OBSERVED_LEGACY_GENERATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Monotonic round id for `start_delegate_secret_migration`, incremented when
 /// a disconnect interrupts an in-flight secret-migration walk so `WasmChannel`
 /// aborts the stale task immediately instead of colliding in `REGISTRY`.
@@ -712,9 +731,18 @@ const DISCOVERY_SETTLE_GRACE_MS: u64 = 6_000;
 const LEGACY_SWEEP_COMPLETION_MS: u64 = 15_000;
 
 /// How long to wait for the current-delegate liveness reply after
-/// `LEGACY_SWEEP_COMPLETION_MS` before refusing to seal `LEGACY_SWEEP`.
+/// `LEGACY_SWEEP_COMPLETION_MS` before retrying or refusing to seal
+/// `LEGACY_SWEEP`. Matches `delegate_migration::wasm_transport::REPLY_TIMEOUT_MS`
+/// (10 s) so piggybacking on an in-flight successor request never times out
+/// prematurely.
 #[cfg(target_arch = "wasm32")]
-const LIVENESS_PING_TIMEOUT_MS: u64 = 5_000;
+const LIVENESS_PING_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum acceptable wall-clock overshoot on `LEGACY_SWEEP_COMPLETION_MS`
+/// before treating the wait as browser/OS suspend drift and repeating the
+/// completion window rather than sealing immediately on wake.
+#[cfg(target_arch = "wasm32")]
+const SWEEP_SUSPEND_DRIFT_ALLOWANCE_MS: f64 = 10_000.0;
 
 /// Hard stop on the "looking for your sites" state, armed at page load, for the
 /// case where the current delegate never answers at all.
@@ -799,37 +827,57 @@ fn arm_discovery_settle_if_ready() {
             //    actively answering before sealing `LEGACY_SWEEP` as Completed.
             //    A half-open TCP stall or suspended tab leaves
             //    `CONNECTION_STATUS == Connected` while dropping frames, so
-            //    wall-clock time alone must never seal completion.
-            gloo_timers::future::sleep(std::time::Duration::from_millis(
-                LEGACY_SWEEP_COMPLETION_MS.saturating_sub(DISCOVERY_SETTLE_GRACE_MS),
-            ))
-            .await;
-            if !settle_timer_may_fire(generation)
-                || !matches!(
-                    &*super::connection::CONNECTION_STATUS.read(),
-                    super::connection::ConnectionStatus::Connected
-                )
-            {
-                return;
-            }
-            let seq_before = current_delegate_reply_seq();
-            // Avoid sending a concurrent `GetPublicKey` if `SECRET_MIGRATION`
-            // is actively awaiting a reply from `current_delegate_key()`; its
-            // own arriving reply will advance `CURRENT_DELEGATE_REPLY_SEQ`.
-            if !super::delegate_migration::wasm_transport::has_pending_for(&current_delegate_key())
-            {
-                request_public_key();
-            }
-            gloo_timers::future::sleep(std::time::Duration::from_millis(LIVENESS_PING_TIMEOUT_MS))
+            //    wall-clock time alone must never seal completion. If the ping
+            //    times out under transient congestion (or tab suspend drift),
+            //    wait another window and re-check rather than stranding
+            //    `LEGACY_SWEEP` in `InFlight` for hours.
+            let remaining_ms = LEGACY_SWEEP_COMPLETION_MS.saturating_sub(DISCOVERY_SETTLE_GRACE_MS);
+            let mut wait_ms = remaining_ms;
+            loop {
+                let sleep_start_ms = js_sys::Date::now();
+                gloo_timers::future::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                if !settle_timer_may_fire(generation)
+                    || LEGACY_SWEEP.has_send_failure(generation)
+                    || !matches!(
+                        &*super::connection::CONNECTION_STATUS.read(),
+                        super::connection::ConnectionStatus::Connected
+                    )
+                {
+                    return;
+                }
+                let elapsed_ms = js_sys::Date::now() - sleep_start_ms;
+                if elapsed_ms > wait_ms as f64 + SWEEP_SUSPEND_DRIFT_ALLOWANCE_MS {
+                    // Tab/OS slept across the completion window; give the
+                    // live node a fresh completion window before sealing.
+                    wait_ms = LEGACY_SWEEP_COMPLETION_MS;
+                    continue;
+                }
+                let seq_before = current_delegate_reply_seq();
+                // Avoid sending a concurrent `GetPublicKey` if `SECRET_MIGRATION`
+                // is actively awaiting a reply from `current_delegate_key()`; its
+                // own arriving reply will advance `CURRENT_DELEGATE_REPLY_SEQ`.
+                if !super::delegate_migration::wasm_transport::has_pending_for(
+                    &current_delegate_key(),
+                ) {
+                    request_public_key();
+                }
+                gloo_timers::future::sleep(std::time::Duration::from_millis(
+                    LIVENESS_PING_TIMEOUT_MS,
+                ))
                 .await;
-            if settle_timer_may_fire(generation)
-                && current_delegate_reply_seq() > seq_before
-                && matches!(
-                    &*super::connection::CONNECTION_STATUS.read(),
-                    super::connection::ConnectionStatus::Connected
-                )
-            {
-                LEGACY_SWEEP.mark_completed(generation);
+                if !settle_timer_may_fire(generation) || LEGACY_SWEEP.has_send_failure(generation) {
+                    return;
+                }
+                if current_delegate_reply_seq() > seq_before
+                    && matches!(
+                        &*super::connection::CONNECTION_STATUS.read(),
+                        super::connection::ConnectionStatus::Connected
+                    )
+                {
+                    LEGACY_SWEEP.mark_completed(generation);
+                    return;
+                }
+                wait_ms = LEGACY_SWEEP_COMPLETION_MS;
             }
         });
     }
@@ -839,23 +887,25 @@ fn arm_discovery_settle_if_ready() {
 /// leaving a COMPLETED sweep alone (freenet/delta#57).
 ///
 /// If the socket dies after the sweep was dispatched but before it finished
-/// its grace window (`SweepPhase::InFlight`), its replies are lost and the
-/// reconnect's fresh `KnownSites` round would otherwise skip the sweep —
-/// leaving a returning user with no route to their sites short of a full reload
-/// (#53). Conversely, if the sweep ALREADY ran cleanly through its grace window
-/// (`SweepPhase::Completed`), re-running ~30 legacy probes on every later
-/// reconnect hammers a flapping node for nothing.
+/// its completion window (`LEGACY_SWEEP_COMPLETION_MS`) and live
+/// current-delegate reply check (`SweepPhase::InFlight`), its replies may be
+/// lost and the reconnect's fresh `KnownSites` round would otherwise skip the
+/// sweep — leaving a returning user with no route to their sites short of a
+/// full reload (#53). Conversely, if the sweep ALREADY completed cleanly
+/// (`SweepPhase::Completed`), re-running ~25 legacy probes plus follow-ups on
+/// every later reconnect hammers a flapping node for nothing.
 ///
 /// We still do NOT use `CURRENT_SITES_LOADED` as the completion signal: that
 /// flag is set whenever the current delegate holds any record, which says
 /// nothing about whether legacy replies arrived. Completion requires the
-/// sweep's own round to survive the full grace window while connected and with
-/// zero send failures.
+/// sweep's own round to survive `LEGACY_SWEEP_COMPLETION_MS` with zero send
+/// failures AND receive a live current-delegate reply proving the socket is
+/// not half-open.
 ///
 /// The `freenet-migrate` secret walk (`SECRET_MIGRATION`) is tracked
-/// independently: it takes longer than the 6 s UI grace window on nodes with
-/// uninstalled predecessors, so a disconnect mid-walk aborts its pending
-/// transport slot and resets only the secret walk without reopening UI
+/// independently: it takes longer than `LEGACY_SWEEP`'s completion window on
+/// nodes with uninstalled predecessors, so a disconnect mid-walk aborts its
+/// pending transport slot and resets only the secret walk without reopening UI
 /// discovery or re-running an already-completed hand-rolled sweep.
 pub fn reset_legacy_migration_for_reconnect() {
     if SECRET_MIGRATION.on_disconnect() {
@@ -933,6 +983,8 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
             };
             if !is_legacy {
                 note_current_delegate_reply();
+            } else if let Some(gen) = legacy_generation_of(&responding_key) {
+                note_observed_legacy_generation(gen);
             }
             // Offer the reply to any in-flight `freenet-migrate` round-trip, and
             // then FALL THROUGH to the normal handling regardless.
@@ -1007,17 +1059,17 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             prefixes.push(prefix.clone());
                         }
                     });
-                    // Mark the site as owner if it exists already. Guard
-                    // against no-op writes: Dioxus notifies subscribers on
-                    // every `write()` drop, even when nothing changed, so
-                    // taking the guard unconditionally during the post-load
-                    // sweep churns every subscriber and re-seeds the editor
-                    // textarea value (#69).
-                    let mut sites = state::SITES.write();
-                    if let Some(site) = sites.get_mut(&prefix) {
-                        let needs_update = site.role != state::SiteRole::Owner
-                            || site.owner_pubkey != vk.to_bytes();
-                        if needs_update {
+                    // Mark the site as owner if it exists already. Check under
+                    // a read guard first so a no-op `PublicKey` reply never
+                    // acquires `SITES.write()` — Dioxus notifies subscribers on
+                    // every `write()` drop even when nothing changed, which
+                    // churns every subscriber and re-seeds the editor textarea
+                    // value (#69).
+                    let needs_update = state::SITES.read().get(&prefix).is_some_and(|site| {
+                        site.role != state::SiteRole::Owner || site.owner_pubkey != vk.to_bytes()
+                    });
+                    if needs_update {
+                        if let Some(site) = state::SITES.write().get_mut(&prefix) {
                             site.role = state::SiteRole::Owner;
                             site.owner_pubkey = vk.to_bytes();
                         }
@@ -1560,7 +1612,7 @@ pub fn start_delegate_secret_migration() {
                 );
                 return;
             }
-            if migration::report_may_seal_page_load(&report)
+            if migration::report_may_seal_page_load(&report, observed_legacy_generations_mask())
                 && matches!(
                     &*super::connection::CONNECTION_STATUS.read(),
                     super::connection::ConnectionStatus::Connected
@@ -1789,6 +1841,13 @@ fn fire_legacy_migration() {
     let _ = generation;
     #[cfg(target_arch = "wasm32")]
     {
+        // If a long (>90 s) startup outage tripped the page-load fallback
+        // before the first `KnownSites` arrived, reopen discovery so the user
+        // sees "Looking for your sites" rather than bare "Welcome to Delta"
+        // while this first legacy sweep runs (#53).
+        if state::SITES.read().is_empty() {
+            state::reopen_site_discovery();
+        }
         log(&format!(
             "Delta: attempting migration from {} legacy delegate(s)",
             LEGACY_DELEGATES.len()
@@ -2642,12 +2701,25 @@ mod tests {
         let grace = body_of("fn arm_discovery_settle_if_ready()");
         let ui_sleep = format!("{}{}", "DISCOVERY_SETTLE_", "GRACE_MS");
         let comp_sleep = format!("{}{}", "LEGACY_SWEEP_", "COMPLETION_MS");
+        let has_pending = format!("{}{}", "has_pending_", "for(");
+        let req_pk = format!("{}{}", "request_public_", "key()");
+        let ping_sleep = format!("{}{}", "LIVENESS_PING_", "TIMEOUT_MS");
         let ping_check = format!("{}{}", "current_delegate_reply_", "seq() > seq_before");
+        let conn_check = format!("{}{}", "ConnectionStatus::", "Connected");
         let mark_legacy = format!("{}{}", "LEGACY_SWEEP.mark_", "completed(generation)");
         let ui_at = grace.find(&ui_sleep).expect("must sleep UI grace window");
         let comp_at = grace
             .find(&comp_sleep)
             .expect("must wait LEGACY_SWEEP_COMPLETION_MS before sealing");
+        let pending_at = grace
+            .find(&has_pending)
+            .expect("must check has_pending_for before sending GetPublicKey ping");
+        let req_pk_at = grace
+            .find(&req_pk)
+            .expect("must send request_public_key() to prove liveness");
+        let ping_sleep_at = grace
+            .find(&ping_sleep)
+            .expect("must wait LIVENESS_PING_TIMEOUT_MS for liveness reply");
         let ping_at = grace
             .find(&ping_check)
             .expect("must verify current-delegate liveness before sealing LEGACY_SWEEP");
@@ -2655,8 +2727,17 @@ mod tests {
             .find(&mark_legacy)
             .expect("must seal LEGACY_SWEEP after liveness proof");
         assert!(
-            ui_at < comp_at && comp_at < ping_at && ping_at < mark_at,
-            "UI grace settle, completion window, liveness check, and mark_completed must stay in order"
+            ui_at < comp_at
+                && comp_at < pending_at
+                && pending_at < req_pk_at
+                && req_pk_at < ping_sleep_at
+                && ping_sleep_at < ping_at
+                && ping_at < mark_at,
+            "UI grace settle, completion window, liveness ping, timeout, check, and mark_completed must stay in order"
+        );
+        assert!(
+            grace[ping_at..mark_at].contains(&conn_check),
+            "must re-check ConnectionStatus::Connected right before sealing LEGACY_SWEEP"
         );
         assert!(
             grace.contains(&format!(
@@ -2664,6 +2745,26 @@ mod tests {
                 "!LEGACY_SWEEP.has_send_", "failure(generation)"
             )),
             "UI grace settle must not hide a known send failure"
+        );
+        assert!(
+            grace
+                .matches(&format!("{}{}", "settle_timer_may_", "fire(generation)"))
+                .count()
+                >= 3,
+            "every sleep in arm_discovery_settle_if_ready must re-check settle_timer_may_fire"
+        );
+
+        // Pin that `handle_delegate_response` actually produces
+        // `CURRENT_DELEGATE_REPLY_SEQ` updates for current-delegate replies
+        // and records observed legacy generations for `report_may_seal_page_load`.
+        let handle = body_of("pub fn handle_delegate_response(");
+        assert!(
+            handle.contains(&format!("{}{}", "note_current_delegate_", "reply()")),
+            "handle_delegate_response must call note_current_delegate_reply() for current-delegate responses"
+        );
+        assert!(
+            handle.contains(&format!("{}{}", "note_observed_legacy_", "generation(")),
+            "handle_delegate_response must record observed legacy generations"
         );
 
         let fallback = body_of("pub fn arm_discovery_fallback()");
@@ -2687,8 +2788,11 @@ mod tests {
             .find(&format!("{}{}", "WasmChannel::", "new(generation)"))
             .expect("start_delegate_secret_migration must pass generation to WasmChannel");
         let gate_at = secret
-            .find(&format!("{}{}", "report_may_seal_", "page_load(&report)"))
-            .expect("start_delegate_secret_migration must check report_may_seal_page_load");
+            .find(&format!(
+                "{}{}",
+                "report_may_seal_", "page_load(&report, observed_legacy_generations_mask())"
+            ))
+            .expect("start_delegate_secret_migration must check report_may_seal_page_load with observed mask");
         let ping_at = secret
             .find(&format!("{}{}", "DelegateRequest::", "GetPublicKey"))
             .expect("start_delegate_secret_migration must run a post-walk liveness ping");
@@ -2706,26 +2810,37 @@ mod tests {
                 && ping_at < seal_at,
             "start_delegate_secret_migration must latch, run walk, check report, verify liveness, then seal"
         );
+        let post_ping = &secret[ping_at..seal_at];
+        assert!(
+            post_ping.contains(&format!(
+                "{}{}",
+                "secret_migration_generation_is_", "current(generation)"
+            )) && post_ping.contains(&conn_check),
+            "start_delegate_secret_migration must re-check generation and ConnectionStatus::Connected before sealing"
+        );
 
         let reset = body_of("pub fn reset_legacy_migration_for_reconnect()");
+        let secret_if = reset
+            .find(&format!("{}{}", "if SECRET_MIGRATION.on_", "disconnect()"))
+            .expect("reset must branch on SECRET_MIGRATION.on_disconnect()");
+        let legacy_if = reset
+            .find(&format!("{}{}", "if LEGACY_SWEEP.on_", "disconnect()"))
+            .expect("reset must branch on LEGACY_SWEEP.on_disconnect()");
         assert!(
-            reset.contains(&format!("{}{}", "LEGACY_SWEEP.on_", "disconnect()")),
-            "reset must route hand-rolled sweep disconnect through LEGACY_SWEEP"
+            secret_if < legacy_if,
+            "SECRET_MIGRATION disconnect branch must precede LEGACY_SWEEP branch"
         );
+        let secret_branch = &reset[secret_if..legacy_if];
         assert!(
-            reset.contains(&format!("{}{}", "SECRET_MIGRATION.on_", "disconnect()")),
-            "reset must route secret-migration disconnect through SECRET_MIGRATION"
-        );
-        assert!(
-            reset.contains(&format!(
+            secret_branch.contains(&format!(
                 "{}{}",
                 "begin_new_secret_migration_", "generation()"
             )),
-            "reset must bump SECRET_MIGRATION_GENERATION when secret migration is interrupted"
+            "SECRET_MIGRATION branch must independently bump SECRET_MIGRATION_GENERATION"
         );
         assert!(
-            reset.contains(&format!("{}{}", "wasm_transport::abort_", "pending()")),
-            "reset must abort parked secret-migration slots when interrupted"
+            secret_branch.contains(&format!("{}{}", "wasm_transport::abort_", "pending()")),
+            "SECRET_MIGRATION branch must independently abort parked transport slots"
         );
     }
 
