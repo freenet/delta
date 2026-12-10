@@ -530,8 +530,13 @@ fn landed_from(state: &DelegateFixture) -> Landed {
 ///
 /// * `fire_legacy_migration` sends `GetPublicKey` / `GetKnownSites` /
 ///   `GetSigningKey` to EVERY legacy delegate, and takes whatever comes back.
+///   Since freenet/delta#112 a request the generation cannot deserialize is no
+///   longer sent; that changes no outcome here, because the node answered such
+///   a request with silence (see `FakeNode::request`), so the model still
+///   sends to every generation and lets the fixture drop it.
 /// * `migrate_per_prefix_signing_key(prefix)` sends `GetSigningKeyForPrefix` to
-///   the current delegate AND every legacy delegate, for every OWNED prefix in
+///   the current delegate AND every legacy delegate (V8+ since #112, same
+///   reasoning), for every OWNED prefix in
 ///   the restored site list. It is guarded on `CURRENT_KEY_PREFIXES`, so a prefix
 ///   already confirmed on the current delegate is not re-probed.
 /// * The `SigningKey` response arm calls `store_signing_key` UNCONDITIONALLY —
