@@ -2843,6 +2843,11 @@ mod tests {
                 (true, true, true, false),
             ),
             (
+                5,
+                "5cac3e5ba33c3995536456dde35d027e23ed9cd5969e0b43b5d904843dddd0e4",
+                (true, true, true, false),
+            ),
+            (
                 6,
                 "eb5396ef340832847151d1339e676b57ca79968ae498fa67951d280b1f5b9231",
                 (true, true, true, false),
@@ -2850,6 +2855,16 @@ mod tests {
             (
                 7,
                 "8a78b8b529aabfa2e160a9ef0c5754aa20d527ee5babaa1951d56ac69082dcda",
+                (true, true, true, true),
+            ),
+            (
+                8,
+                "b7179907eb526754148c60fe9281070c4d8e629a824281455511881b3ee4c807",
+                (true, true, true, true),
+            ),
+            (
+                9,
+                "4d576358229eed2ea567d8c3275776f584a0a66f41b4b05058644da4d4fc56aa",
                 (true, true, true, true),
             ),
         ];

@@ -48,7 +48,8 @@ pub fn request_export() {
     }
 
     // If the key is only in a legacy delegate, we can't extract raw bytes
-    // (pre-V7 delegates did not support per-prefix GetSigningKey).
+    // (legacy delegates before V8 in `legacy_delegates.toml` did not support
+    // per-prefix GetSigningKeyForPrefix).
     if !crate::freenet_api::delegate::has_current_key() {
         *EXPORT_ERROR.write() = Some(
             "Signing key is stored in a previous delegate version and cannot be exported. \
