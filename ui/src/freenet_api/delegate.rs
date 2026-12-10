@@ -1958,7 +1958,9 @@ mod tests {
     /// source pin is the right tool because the call sites are unreachable
     /// natively; the helpers' behaviour is pinned by the tests above. Needles
     /// are built at runtime so this test cannot satisfy itself via
-    /// `include_str!`.
+    /// `include_str!`. Scope: this file only. `LEGACY_DELEGATES` is `pub`, and
+    /// the one other legacy sender (`delegate_migration.rs`, via
+    /// `send_to_delegate_key_pub`) gates itself on the same table.
     #[test]
     fn every_legacy_fan_out_is_capability_gated() {
         let src = include_str!("delegate.rs");
@@ -2008,6 +2010,19 @@ mod tests {
             "the GetSiteState follow-up must be the only send to the responder"
         );
 
+        // Every send in this file is accounted for: the four legacy fan-outs
+        // above, `send_delegate_request` and `send_signing_request` (current
+        // delegate only), `send_to_delegate_key_pub` (the freenet-migrate
+        // transport, gated by `DeltaPredecessorIo`), and the definition. A new
+        // send anywhere — say to `responding_key` with another request kind —
+        // must come through here and be checked against the capability table.
+        assert_eq!(
+            production.matches(&send).count(),
+            7,
+            "a send to a delegate was added or removed; if it can reach a legacy \
+             delegate, gate it through legacy_targets / delegate_understands"
+        );
+
         // Only these functions may touch the legacy table or build a legacy
         // key. `fire_legacy_migration` may only check emptiness / log the count.
         let allowed = [
@@ -2024,16 +2039,25 @@ mod tests {
         let mut current_fn = "";
         for line in production.lines() {
             let trimmed = line.trim_start();
-            if let Some(rest) = line
-                .strip_prefix("fn ")
-                .or_else(|| line.strip_prefix("pub fn "))
-            {
-                current_fn = &rest[..rest.find('(').unwrap_or(rest.len())];
+            // Every column-0 line that opens an item resets the tracker, so a
+            // `pub(crate) fn`, `async fn` or `const` cannot inherit the name of
+            // an allowlisted function above it. A non-fn item gets no name and
+            // is never allowed to touch the table.
+            let opens_item = !line.is_empty()
+                && !line.starts_with(char::is_whitespace)
+                && !["}", ")", "]", "#[", "//"]
+                    .iter()
+                    .any(|p| line.starts_with(p));
+            if opens_item {
+                current_fn = match line.rfind("fn ") {
+                    Some(at) => {
+                        let rest = &line[at + 3..];
+                        &rest[..rest.find(['(', '<']).unwrap_or(rest.len())]
+                    }
+                    None => "",
+                };
             }
             if trimmed.starts_with("//") || !(line.contains(&table) || line.contains(&key_ctor)) {
-                continue;
-            }
-            if line.starts_with("pub static ") || line.starts_with("static ") {
                 continue;
             }
             let ok = allowed.contains(&current_fn)
