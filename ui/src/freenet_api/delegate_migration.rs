@@ -1207,6 +1207,62 @@ pub async fn run_delegate_migration<C: DeltaDelegateChannel, M: MigrationMarkerS
     .await
 }
 
+/// Whether `report` represents a clean secret-migration pass that may seal
+/// page-load completion (paired with a live post-walk current-delegate ping).
+///
+/// `observed_legacy_mask` is the bitmask of legacy generation indices (bit `g`
+/// for generation `g < 64`) from which `handle_delegate_response` received a
+/// real reply this page load. If `SECRET_MIGRATION` timed out on a generation
+/// that `LEGACY_SWEEP` already proved is installed on this node, we refuse to
+/// seal so a reconnect can retry that generation's export.
+///
+/// Every [`PredecessorMigration`] variant is matched explicitly so any future
+/// variant cannot silently seal:
+/// - `Imported`, `NoData`, `AlreadyMigrated`, `Superseded`: settled.
+/// - `Unresponsive { error: None, generation, .. }`: the predecessor's
+///   `probe_executable` preflight returned `Ok(false)` (silence), which is the
+///   normal outcome on a real network node for every historical generation
+///   never installed there — EXCEPT if `observed_legacy_mask` proves that
+///   generation IS installed, in which case silence was transient congestion
+///   and must NOT seal. (Callers also pair this check with a live post-walk
+///   ping to the current delegate and timer-drift detection so half-open
+///   sockets and OS sleep cannot falsely seal.)
+/// - `Unresponsive { error: Some(_), .. }`: an executable predecessor failed a
+///   fetch or transport round-trip; retryable, must NOT seal.
+/// - `WriterUnavailable { .. }`: successor writer failed; must NOT seal.
+/// - `Incomplete { tally, failure, .. }`: may seal only when no item failed or
+///   was withheld (`!tally.retry_may_help()`) and any `failure` was a permanent
+///   per-item rejection (`WriterStage::Item`), not a flush/marker failure.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn report_may_seal_page_load(
+    report: &DelegateMigrationReport,
+    observed_legacy_mask: u64,
+) -> bool {
+    use freenet_migrate::{PredecessorMigration, WriterStage};
+    report.predecessors.iter().all(|p| match p {
+        PredecessorMigration::Imported { .. }
+        | PredecessorMigration::NoData { .. }
+        | PredecessorMigration::AlreadyMigrated { .. }
+        | PredecessorMigration::Superseded { .. } => true,
+        PredecessorMigration::Unresponsive {
+            error: None,
+            generation,
+            ..
+        } => {
+            let bit = 1u64.checked_shl(*generation).unwrap_or(0);
+            (observed_legacy_mask & bit) == 0
+        }
+        PredecessorMigration::Unresponsive { error: Some(_), .. }
+        | PredecessorMigration::WriterUnavailable { .. } => false,
+        PredecessorMigration::Incomplete { tally, failure, .. } => {
+            !tally.retry_may_help()
+                && failure
+                    .as_ref()
+                    .is_none_or(|f| matches!(f.stage, WriterStage::Item))
+        }
+    })
+}
+
 /// Build the library's lineage from Delta's generated `LEGACY_DELEGATES` table.
 ///
 /// The table is `(delegate_key, code_hash)` OLDEST-FIRST, so the slice index is
@@ -1433,6 +1489,7 @@ pub mod correlation {
     pub struct SlotState {
         reply: Option<DelegateResponse>,
         timed_out: bool,
+        aborted: bool,
         waker: Option<Waker>,
     }
 
@@ -1441,15 +1498,42 @@ pub mod correlation {
     /// (which awaits it).
     pub type Slot = Rc<RefCell<SlotState>>;
 
+    /// Whether `slot` was aborted by a connection disconnect before resolving.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn is_aborted(slot: &Slot) -> bool {
+        slot.borrow().aborted
+    }
+
+    /// Mark `slot` as aborted (e.g. due to a disconnect or browser/OS suspend
+    /// detected via wall-clock timer drift), waking any parked awaiter after
+    /// releasing the `RefCell` borrow.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn mark_aborted(slot: &Slot) {
+        let waker = {
+            let mut state = slot.borrow_mut();
+            if state.reply.is_some() {
+                return;
+            }
+            state.aborted = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     /// Expire `slot` if it has not been resolved, waking its awaiter so the
     /// round-trip resolves as `None` (silence) instead of hanging the walk.
     pub fn mark_timed_out(slot: &Slot) {
-        let mut state = slot.borrow_mut();
-        if state.reply.is_some() {
-            return;
-        }
-        state.timed_out = true;
-        if let Some(waker) = state.waker.take() {
+        let waker = {
+            let mut state = slot.borrow_mut();
+            if state.reply.is_some() || state.aborted {
+                return;
+            }
+            state.timed_out = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -1492,25 +1576,67 @@ pub mod correlation {
         /// first. Returns `true` if it was consumed.
         pub fn offer(&self, responding_key: &DelegateKey, response: &DelegateResponse) -> bool {
             let mut pending = self.pending.borrow_mut();
-            // An await that already timed out has resolved as silence and
-            // nobody is listening on it. Left parked, it would swallow the
-            // next matching reply (oldest waiter first) — which may belong to
-            // a LIVE await — and since a timed-out export sub-request fails
-            // the whole fetch, that would turn one timeout into a second,
-            // spurious one.
-            pending.retain(|p| !p.slot.borrow().timed_out);
+            // An await that already timed out or was aborted (e.g. by suspend
+            // timer drift) has resolved as silence/error and nobody is
+            // listening on it. Left parked, it would swallow the next matching
+            // reply (oldest waiter first) — which may belong to a LIVE await —
+            // and since an unanswered export sub-request fails the whole fetch,
+            // that would turn one timeout/abort into a second, spurious one.
+            pending.retain(|p| {
+                let s = p.slot.borrow();
+                !s.timed_out && !s.aborted
+            });
             let Some(index) = pending.iter().position(|p| {
                 p.target == responding_key.bytes() && p.expectation.matches(response)
             }) else {
                 return false;
             };
             let entry = pending.remove(index);
-            let mut slot = entry.slot.borrow_mut();
-            slot.reply = Some(response.clone());
-            if let Some(waker) = slot.waker.take() {
+            let waker = {
+                let mut slot = entry.slot.borrow_mut();
+                slot.reply = Some(response.clone());
+                slot.waker.take()
+            };
+            drop(pending);
+            if let Some(waker) = waker {
                 waker.wake();
             }
             true
+        }
+
+        /// Abort every parked await (e.g. when the WebSocket drops mid-walk).
+        ///
+        /// Drains the registry and wakes every pending waiter (after releasing
+        /// every `RefCell` borrow) so an interrupted migration task exits
+        /// immediately instead of lingering for its 10 s per-predecessor
+        /// timeouts and colliding with the reconnect's walk.
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        pub fn abort_all(&self) {
+            let drained: Vec<Pending> = self.pending.borrow_mut().drain(..).collect();
+            let mut wakers = Vec::with_capacity(drained.len());
+            for entry in drained {
+                let mut slot = entry.slot.borrow_mut();
+                if slot.reply.is_none() {
+                    slot.aborted = true;
+                    if let Some(waker) = slot.waker.take() {
+                        wakers.push(waker);
+                    }
+                }
+            }
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+
+        /// Whether any live (non-timed-out, non-aborted) await is currently
+        /// parked for `target`.
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+        pub fn has_pending_for(&self, target: &DelegateKey) -> bool {
+            let target_bytes = target.bytes();
+            self.pending.borrow().iter().any(|p| {
+                let s = p.slot.borrow();
+                p.target == target_bytes && !s.timed_out && !s.aborted && s.reply.is_none()
+            })
         }
 
         /// How many awaits are parked. Test observability.
@@ -1525,7 +1651,8 @@ pub mod correlation {
         }
     }
 
-    /// Awaits a slot's resolution: `Some(reply)` or `None` on timeout.
+    /// Awaits a slot's resolution: `Some(reply)`, or `None` on timeout or
+    /// disconnect abort.
     pub struct ReplyFuture {
         /// The slot being awaited.
         pub slot: Slot,
@@ -1539,7 +1666,7 @@ pub mod correlation {
             if let Some(reply) = state.reply.take() {
                 return Poll::Ready(Some(reply));
             }
-            if state.timed_out {
+            if state.timed_out || state.aborted {
                 return Poll::Ready(None);
             }
             state.waker = Some(cx.waker().clone());
@@ -1576,6 +1703,13 @@ pub mod wasm_transport {
 
     thread_local! {
         static REGISTRY: PendingRegistry = const { PendingRegistry::new() };
+        /// Page-lifetime in-memory marker fallback used when `localStorage` is
+        /// unavailable (such as inside the sandboxed gateway iframe). Shared
+        /// across reconnect retries within the same page load so completed
+        /// predecessors are not re-walked and `InProgress { saw_data: true }`
+        /// sticky-data markers survive a mid-walk disconnect.
+        static IN_MEMORY_MARKERS: std::cell::RefCell<BTreeMap<Vec<u8>, MigrationMarker>> =
+            const { std::cell::RefCell::new(BTreeMap::new()) };
     }
 
     /// Offer a delegate response to any waiting migration round-trip.
@@ -1588,59 +1722,121 @@ pub mod wasm_transport {
         REGISTRY.with(|registry| registry.offer(responding_key, response))
     }
 
-    /// The production [`DeltaDelegateChannel`].
-    pub struct WasmChannel;
+    /// Whether any migration round-trip is currently awaiting a reply from
+    /// `target`.
+    pub fn has_pending_for(target: &DelegateKey) -> bool {
+        REGISTRY.with(|registry| registry.has_pending_for(target))
+    }
+
+    /// Transport error returned when the WebSocket disconnects mid-walk and
+    /// interrupts the active secret-migration round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChannelDisconnected;
+
+    /// Abort every in-flight migration await after a WebSocket disconnect so
+    /// the interrupted walk exits immediately rather than colliding with the
+    /// reconnect's walk in `REGISTRY`.
+    pub fn abort_pending() {
+        REGISTRY.with(PendingRegistry::abort_all);
+    }
+
+    /// The production [`DeltaDelegateChannel`], bound to the secret-migration
+    /// `generation` it was created for.
+    pub struct WasmChannel {
+        generation: u64,
+    }
+
+    impl WasmChannel {
+        pub fn new(generation: u64) -> Self {
+            Self { generation }
+        }
+    }
 
     impl DeltaDelegateChannel for WasmChannel {
-        type Error = core::convert::Infallible;
+        type Error = ChannelDisconnected;
 
         fn request(
             &self,
             target: &DelegateKey,
             request: DelegateRequest,
         ) -> impl Future<Output = Result<Option<DelegateResponse>, Self::Error>> {
-            let slot = match REGISTRY.with(|registry| registry.register(target, &request)) {
-                Some(slot) => {
-                    super::super::delegate::send_to_delegate_key_pub(&request, target.clone());
-                    arm_timeout(slot.clone());
-                    slot
-                }
-                None => {
-                    // A request the delegate does not understand is never sent.
-                    let slot: Slot = Slot::default();
-                    correlation::mark_timed_out(&slot);
-                    slot
+            let generation = self.generation;
+            let stale_before_send =
+                !super::super::delegate::secret_migration_generation_is_current(generation);
+            let slot = if stale_before_send {
+                None
+            } else {
+                match REGISTRY.with(|registry| registry.register(target, &request)) {
+                    Some(slot) => {
+                        let abort_slot = slot.clone();
+                        super::super::delegate::send_to_delegate_key_pub(
+                            &request,
+                            target.clone(),
+                            move || correlation::mark_aborted(&abort_slot),
+                        );
+                        arm_timeout(slot.clone());
+                        Some(slot)
+                    }
+                    None => {
+                        // A request the delegate does not understand is never sent.
+                        let slot: Slot = Slot::default();
+                        correlation::mark_timed_out(&slot);
+                        Some(slot)
+                    }
                 }
             };
-            async move { Ok(correlation::ReplyFuture { slot }.await) }
+            async move {
+                let Some(slot) = slot else {
+                    return Err(ChannelDisconnected);
+                };
+                let reply = correlation::ReplyFuture { slot: slot.clone() }.await;
+                if correlation::is_aborted(&slot)
+                    || !super::super::delegate::secret_migration_generation_is_current(generation)
+                {
+                    return Err(ChannelDisconnected);
+                }
+                Ok(reply)
+            }
         }
     }
+
+    /// Maximum acceptable wall-clock overshoot on `REPLY_TIMEOUT_MS` before
+    /// treating the timeout as browser/OS suspend drift rather than genuine
+    /// predecessor silence.
+    const SUSPEND_DRIFT_ALLOWANCE_MS: f64 = 10_000.0;
 
     /// Fire a timer that marks the slot timed-out, so a silent predecessor
     /// resolves as `Ok(None)` (→ `Unresponsive`) instead of hanging the walk.
+    ///
+    /// If wall-clock elapsed time overshoots `REPLY_TIMEOUT_MS` by more than
+    /// `SUSPEND_DRIFT_ALLOWANCE_MS` (e.g. laptop lid closed / tab suspended),
+    /// mark the slot `aborted` instead of `timed_out` so `WasmChannel` surfaces
+    /// `Err(ChannelDisconnected)` (`Unresponsive { error: Some(_) }`) and
+    /// refuses to seal the walk.
     fn arm_timeout(slot: Slot) {
-        use wasm_bindgen::prelude::*;
-        let cb = Closure::<dyn Fn()>::new(move || {
-            correlation::mark_timed_out(&slot);
+        let started_ms = js_sys::Date::now();
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::sleep(std::time::Duration::from_millis(u64::from(
+                REPLY_TIMEOUT_MS,
+            )))
+            .await;
+            let elapsed_ms = js_sys::Date::now() - started_ms;
+            if elapsed_ms > f64::from(REPLY_TIMEOUT_MS) + SUSPEND_DRIFT_ALLOWANCE_MS {
+                correlation::mark_aborted(&slot);
+            } else {
+                correlation::mark_timed_out(&slot);
+            }
         });
-        if let Some(window) = web_sys::window() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                REPLY_TIMEOUT_MS as i32,
-            );
-        }
-        cb.forget();
     }
 
-    /// `localStorage`-backed marker store, falling back to page memory.
+    /// `localStorage`-backed marker store, falling back to page-lifetime
+    /// thread-local memory ([`IN_MEMORY_MARKERS`]).
     ///
     /// See [`MigrationMarkerStore`] for why markers cannot live in the delegate
     /// (no generic secret-set request, and adding one would re-key it) and what
     /// the page-lifetime fallback costs in the gateway iframe.
     #[derive(Default)]
-    pub struct BrowserMarkers {
-        memory: BTreeMap<Vec<u8>, MigrationMarker>,
-    }
+    pub struct BrowserMarkers;
 
     impl BrowserMarkers {
         fn storage_key(predecessor: &DelegateKey) -> String {
@@ -1655,6 +1851,14 @@ pub mod wasm_transport {
         type Error = core::convert::Infallible;
 
         fn load(&self, predecessor: &DelegateKey) -> Result<Option<MigrationMarker>, Self::Error> {
+            // Check page-lifetime in-memory markers first so a fresher marker
+            // written during this page load is never shadowed by a stale
+            // `localStorage` value if `set_item` failed (e.g. QuotaExceeded).
+            if let Some(marker) =
+                IN_MEMORY_MARKERS.with(|m| m.borrow().get(predecessor.bytes()).copied())
+            {
+                return Ok(Some(marker));
+            }
             if let Some(value) = web_sys::window()
                 .and_then(|w| w.local_storage().ok().flatten())
                 .and_then(|s| s.get_item(&Self::storage_key(predecessor)).ok().flatten())
@@ -1666,7 +1870,7 @@ pub mod wasm_transport {
                     _ => MigrationMarker::InProgress { saw_data: false },
                 }));
             }
-            Ok(self.memory.get(predecessor.bytes()).copied())
+            Ok(None)
         }
 
         fn store(
@@ -1687,7 +1891,9 @@ pub mod wasm_transport {
             {
                 let _ = storage.set_item(&Self::storage_key(predecessor), encoded);
             }
-            self.memory.insert(predecessor.bytes().to_vec(), marker);
+            IN_MEMORY_MARKERS.with(|m| {
+                m.borrow_mut().insert(predecessor.bytes().to_vec(), marker);
+            });
             Ok(())
         }
     }
@@ -3013,5 +3219,519 @@ mod tests {
                 "{request:?} must still be answered by it"
             );
         }
+    }
+
+    #[test]
+    fn abort_all_wakes_and_marks_pending_slot_aborted() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ReentrantCountingWaker {
+            wakes: AtomicUsize,
+            slot: correlation::Slot,
+        }
+        // SAFETY: single-threaded unit test; `Slot` (`Rc<RefCell<_>>`) is only
+        // accessed on this thread. Re-entering `is_aborted(&slot)` inside
+        // `wake()` panics with `BorrowMutError` if `abort_all` ever holds a
+        // `RefMut` borrow across `waker.wake()`.
+        struct LocalWaker(ReentrantCountingWaker);
+        unsafe impl Send for LocalWaker {}
+        unsafe impl Sync for LocalWaker {}
+        impl Wake for LocalWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.wakes.fetch_add(1, Ordering::SeqCst);
+                assert!(correlation::is_aborted(&self.0.slot));
+            }
+        }
+
+        let registry = correlation::PendingRegistry::new();
+        let target_a = diff::delegate_key([0x77; 32]);
+        let target_b = diff::delegate_key([0x78; 32]);
+        let unrelated = diff::delegate_key([0x79; 32]);
+        let slot_a = registry
+            .register(&target_a, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+        let slot_b = registry
+            .register(&target_b, &DelegateRequest::GetKnownSites)
+            .expect("protocol");
+        assert_eq!(registry.pending_len(), 2);
+        assert!(registry.has_pending_for(&target_a));
+        assert!(
+            !registry.has_pending_for(&unrelated),
+            "has_pending_for must filter by target key"
+        );
+
+        // Verify a timed-out slot still parked in `pending` reports false for
+        // `has_pending_for` before any `offer()` purges it.
+        let timed_target = diff::delegate_key([0x7a; 32]);
+        let timed_slot = registry
+            .register(&timed_target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+        assert!(registry.has_pending_for(&timed_target));
+        correlation::mark_timed_out(&timed_slot);
+        assert!(
+            !registry.has_pending_for(&timed_target),
+            "timed-out slot must not count as pending"
+        );
+
+        // Poll both futures FIRST so their wakers are actually parked in the
+        // slots — without polling first, `abort_all()` never exercises
+        // `waker.wake()`.
+        let counter_a = Arc::new(LocalWaker(ReentrantCountingWaker {
+            wakes: AtomicUsize::new(0),
+            slot: slot_a.clone(),
+        }));
+        let counter_b = Arc::new(LocalWaker(ReentrantCountingWaker {
+            wakes: AtomicUsize::new(0),
+            slot: slot_b.clone(),
+        }));
+        let waker_a = Waker::from(counter_a.clone());
+        let waker_b = Waker::from(counter_b.clone());
+        let mut fut_a = correlation::ReplyFuture {
+            slot: slot_a.clone(),
+        };
+        let mut fut_b = correlation::ReplyFuture {
+            slot: slot_b.clone(),
+        };
+        assert!(matches!(
+            Pin::new(&mut fut_a).poll(&mut Context::from_waker(&waker_a)),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut fut_b).poll(&mut Context::from_waker(&waker_b)),
+            Poll::Pending
+        ));
+
+        registry.abort_all();
+        assert_eq!(registry.pending_len(), 0);
+        assert!(!registry.has_pending_for(&target_a));
+        assert!(correlation::is_aborted(&slot_a));
+        assert!(correlation::is_aborted(&slot_b));
+        assert_eq!(
+            counter_a.0.wakes.load(Ordering::SeqCst),
+            1,
+            "abort_all must wake parked waiter A"
+        );
+        assert_eq!(
+            counter_b.0.wakes.load(Ordering::SeqCst),
+            1,
+            "abort_all must wake parked waiter B"
+        );
+
+        // Late timeout or late reply after abort must be harmless no-ops.
+        correlation::mark_timed_out(&slot_a);
+        assert!(!registry.offer(&target_b, &DelegateResponse::KnownSites(Vec::new())));
+
+        assert!(matches!(
+            Pin::new(&mut fut_a).poll(&mut Context::from_waker(&waker_a)),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(
+            Pin::new(&mut fut_b).poll(&mut Context::from_waker(&waker_b)),
+            Poll::Ready(None)
+        ));
+    }
+
+    /// A slot aborted in place via `mark_aborted` (e.g. suspend timer drift or
+    /// send failure without a full disconnect) stays parked in `pending` until
+    /// pruned. `offer()` must prune `aborted` slots alongside `timed_out` ones
+    /// so a dead aborted slot can never swallow a later live reply.
+    #[test]
+    fn an_aborted_await_does_not_swallow_a_later_reply() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ReentrantAbortWaker {
+            wakes: AtomicUsize,
+            slot: correlation::Slot,
+        }
+        struct LocalAbortWaker(ReentrantAbortWaker);
+        unsafe impl Send for LocalAbortWaker {}
+        unsafe impl Sync for LocalAbortWaker {}
+        impl Wake for LocalAbortWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.wakes.fetch_add(1, Ordering::SeqCst);
+                // Re-entering `slot.borrow()` inside `wake()` panics with
+                // `BorrowMutError` if `mark_aborted` holds a `RefMut` across `wake()`.
+                assert!(correlation::is_aborted(&self.0.slot));
+            }
+        }
+
+        let registry = correlation::PendingRegistry::new();
+        let target = diff::delegate_key([0x7b; 32]);
+        let stale = registry
+            .register(&target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+
+        let counter = Arc::new(LocalAbortWaker(ReentrantAbortWaker {
+            wakes: AtomicUsize::new(0),
+            slot: stale.clone(),
+        }));
+        let waker = Waker::from(counter.clone());
+        let mut stale_fut = correlation::ReplyFuture {
+            slot: stale.clone(),
+        };
+        assert!(matches!(
+            Pin::new(&mut stale_fut).poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+
+        correlation::mark_aborted(&stale);
+        assert_eq!(counter.0.wakes.load(Ordering::SeqCst), 1);
+        assert!(!registry.has_pending_for(&target));
+        assert!(matches!(
+            Pin::new(&mut stale_fut).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(None)
+        ));
+
+        let live = registry
+            .register(&target, &DelegateRequest::GetPublicKey)
+            .expect("protocol");
+        assert!(registry.has_pending_for(&target));
+        assert!(registry.offer(
+            &target,
+            &DelegateResponse::Error(correlation::ERR_NO_SIGNING_KEY.into()),
+        ));
+        assert_eq!(registry.pending_len(), 0);
+        assert!(
+            diff::block_on(correlation::ReplyFuture { slot: live }).is_some(),
+            "a live await must receive the reply instead of a suspend-aborted dead slot stealing it"
+        );
+    }
+
+    #[test]
+    fn report_may_seal_page_load_rejects_retryable_and_accepts_uninstalled() {
+        use freenet_migrate::{ImportTally, PredecessorMigration, WriterFailure, WriterStage};
+
+        let key = diff::delegate_key([0x55; 32]);
+        let make_report = |predecessors| DelegateMigrationReport { predecessors };
+
+        // Healthy run where uninstalled generations timed out cleanly (error: None)
+        // and were NOT observed responding in the legacy sweep.
+        let healthy = make_report(vec![
+            PredecessorMigration::Imported {
+                key: key.clone(),
+                generation: 9,
+                tally: ImportTally::default(),
+            },
+            PredecessorMigration::NoData {
+                key: key.clone(),
+                generation: 8,
+            },
+            PredecessorMigration::AlreadyMigrated {
+                key: key.clone(),
+                generation: 7,
+            },
+            PredecessorMigration::Superseded {
+                key: key.clone(),
+                generation: 5,
+            },
+            PredecessorMigration::Unresponsive {
+                key: key.clone(),
+                generation: 6,
+                error: None,
+            },
+        ]);
+        assert!(report_may_seal_page_load(&healthy, 0));
+        // Positive non-zero mask: settled generations (8, 9) WERE observed
+        // responding while unobserved generation 6 is genuinely uninstalled.
+        // Ensures the bitmask check tests the specific generation bit rather
+        // than rejecting every non-zero mask.
+        assert!(
+            report_may_seal_page_load(&healthy, (1u64 << 9) | (1u64 << 8)),
+            "settled generations in observed_legacy_mask must not block sealing unobserved uninstalled generations"
+        );
+
+        // If generation 6 WAS observed responding on this node, its `error: None`
+        // silence in `SECRET_MIGRATION` was transient congestion — MUST NOT seal.
+        assert!(
+            !report_may_seal_page_load(&healthy, 1u64 << 6),
+            "must not seal when a generation proved installed timed out in secret migration"
+        );
+
+        // Mixed multi-predecessor negative cases (so mutating `.all` to `.any`
+        // fails every assertion below).
+        let settled = PredecessorMigration::Imported {
+            key: key.clone(),
+            generation: 8,
+            tally: ImportTally::default(),
+        };
+
+        // Executable predecessor whose export sub-request failed or timed out
+        // carries `error: Some(...)` — MUST NOT seal.
+        assert!(!report_may_seal_page_load(
+            &make_report(vec![
+                settled.clone(),
+                PredecessorMigration::Unresponsive {
+                    key: key.clone(),
+                    generation: 9,
+                    error: Some("NoReply(\"GetSigningKey\")".into()),
+                },
+            ]),
+            0,
+        ));
+
+        // Successor writer unavailable — MUST NOT seal.
+        assert!(!report_may_seal_page_load(
+            &make_report(vec![
+                settled.clone(),
+                PredecessorMigration::WriterUnavailable {
+                    key: key.clone(),
+                    generation: 9,
+                    failure: WriterFailure {
+                        stage: WriterStage::ReadMarker,
+                        error: "transport".into(),
+                    },
+                },
+            ]),
+            0,
+        ));
+
+        // Incomplete with a retryable item failure — MUST NOT seal.
+        assert!(!report_may_seal_page_load(
+            &make_report(vec![
+                settled.clone(),
+                PredecessorMigration::Incomplete {
+                    key: key.clone(),
+                    generation: 9,
+                    tally: ImportTally {
+                        failed: 1,
+                        ..ImportTally::default()
+                    },
+                    failure: Some(WriterFailure {
+                        stage: WriterStage::Item,
+                        error: "NoAck".into(),
+                    }),
+                },
+            ]),
+            0,
+        ));
+
+        // Incomplete with withheld items (`failure: None`) — MUST NOT seal.
+        assert!(!report_may_seal_page_load(
+            &make_report(vec![
+                settled.clone(),
+                PredecessorMigration::Incomplete {
+                    key: key.clone(),
+                    generation: 9,
+                    tally: ImportTally {
+                        withheld: 1,
+                        ..ImportTally::default()
+                    },
+                    failure: None,
+                },
+            ]),
+            0,
+        ));
+
+        // Incomplete with a flush/marker failure even if item tally is clean — MUST NOT seal.
+        for stage in [
+            WriterStage::BeginMarker,
+            WriterStage::Flush,
+            WriterStage::CompleteMarker,
+        ] {
+            assert!(!report_may_seal_page_load(
+                &make_report(vec![
+                    settled.clone(),
+                    PredecessorMigration::Incomplete {
+                        key: key.clone(),
+                        generation: 9,
+                        tally: ImportTally::default(),
+                        failure: Some(WriterFailure {
+                            stage,
+                            error: "writer failed".into(),
+                        }),
+                    },
+                ]),
+                0,
+            ));
+        }
+
+        // Incomplete whose ONLY blemish is a permanent item rejection (will
+        // never succeed on retry) — may seal so it doesn't spin forever.
+        assert!(report_may_seal_page_load(
+            &make_report(vec![
+                settled,
+                PredecessorMigration::Incomplete {
+                    key,
+                    generation: 9,
+                    tally: ImportTally {
+                        rejected: 1,
+                        ..ImportTally::default()
+                    },
+                    failure: Some(WriterFailure {
+                        stage: WriterStage::Item,
+                        error: "malformed".into(),
+                    }),
+                },
+            ]),
+            0,
+        ));
+    }
+
+    #[test]
+    fn mid_walk_transport_disconnect_does_not_seal_interrupted_predecessor() {
+        struct DisconnectChannel {
+            calls: std::cell::Cell<usize>,
+            fail_from_call: usize,
+            pred_key: DelegateKey,
+        }
+
+        impl DeltaDelegateChannel for DisconnectChannel {
+            type Error = &'static str;
+
+            async fn request(
+                &self,
+                target: &DelegateKey,
+                request: DelegateRequest,
+            ) -> Result<Option<DelegateResponse>, Self::Error> {
+                let n = self.calls.get();
+                self.calls.set(n + 1);
+                if n < self.fail_from_call
+                    && target == &self.pred_key
+                    && matches!(request, DelegateRequest::GetPublicKey)
+                {
+                    return Ok(Some(DelegateResponse::Error(
+                        correlation::ERR_NO_SIGNING_KEY.into(),
+                    )));
+                }
+                Err("disconnected")
+            }
+        }
+
+        let successor = diff::delegate_key([0x99; 32]);
+        let pred_v10 = diff::delegate_key([0x88; 32]);
+        let pred_v9 = diff::delegate_key([0x87; 32]);
+        let lineage = vec![
+            DelegateLineageEntry {
+                generation: 8,
+                code_hash: [0x87; 32],
+                delegate_key: [0x87; 32],
+                irregular_key: false,
+                note: "v9",
+            },
+            DelegateLineageEntry {
+                generation: 9,
+                code_hash: [0x88; 32],
+                delegate_key: [0x88; 32],
+                irregular_key: false,
+                note: "v10",
+            },
+        ];
+
+        // Case 1: disconnect during `fetch_secrets` (after `probe_executable` succeeded).
+        // Case 2: disconnect during `probe_executable` itself (`fail_from_call = 0`).
+        for fail_from_call in [1usize, 0usize] {
+            let channel = DisconnectChannel {
+                calls: std::cell::Cell::new(0),
+                fail_from_call,
+                pred_key: pred_v10.clone(),
+            };
+            let mut markers = diff::MemoryMarkers::default();
+            let report = diff::block_on(run_delegate_migration(
+                &channel,
+                &mut markers,
+                successor.clone(),
+                &lineage,
+                Vec::new(),
+            ));
+
+            assert!(
+                !report_may_seal_page_load(&report, 0),
+                "fail_from_call={fail_from_call}: transport disconnect must NOT seal page-load completion"
+            );
+            assert!(
+                report.predecessors.iter().all(|p| matches!(
+                    p,
+                    freenet_migrate::PredecessorMigration::Unresponsive {
+                        error: Some(_),
+                        ..
+                    }
+                )),
+                "fail_from_call={fail_from_call}: every disconnected predecessor must record error: Some(_)"
+            );
+            assert!(
+                markers.load(&pred_v10).unwrap().is_none(),
+                "interrupted predecessor must not earn a Done marker"
+            );
+            assert!(
+                markers.load(&pred_v9).unwrap().is_none(),
+                "unreached predecessor after disconnect must not earn a Done marker"
+            );
+        }
+    }
+
+    /// `wasm_transport::WasmChannel` is wasm-only; pin that `request` checks
+    /// `secret_migration_generation_is_current` before registering/sending and
+    /// after `.await`, checks `correlation::is_aborted(&slot)`, detects timer
+    /// suspend drift via `mark_aborted`, and that `BrowserMarkers` reads AND
+    /// writes the thread-local `IN_MEMORY_MARKERS`.
+    #[test]
+    fn wasm_transport_disconnect_and_page_lifetime_markers_are_wired() {
+        let src = include_str!("delegate_migration.rs");
+        let prod = &src[..src
+            .find(&format!("{}{}", "#[cfg(test)]\nmod ", "tests"))
+            .expect("test module marker")];
+        let wasm_mod = prod
+            .split("pub mod wasm_transport {")
+            .nth(1)
+            .expect("wasm_transport module must exist");
+
+        let gen_check = format!(
+            "{}{}",
+            "secret_migration_generation_is_", "current(generation)"
+        );
+        assert_eq!(
+            wasm_mod.matches(&gen_check).count(),
+            2,
+            "WasmChannel::request must check secret_migration_generation_is_current both before sending and after awaiting"
+        );
+        assert!(
+            wasm_mod.contains(&format!("{}{}", "correlation::is_", "aborted(&slot)")),
+            "WasmChannel::request must treat an aborted slot as ChannelDisconnected"
+        );
+        assert!(
+            wasm_mod.contains(&format!("{}{}", "correlation::mark_", "aborted(&slot)"))
+                && wasm_mod.contains(&format!("{}{}", "SUSPEND_DRIFT_", "ALLOWANCE_MS"))
+                && wasm_mod.contains(&format!("{}{}", "js_sys::Date::", "now()")),
+            "arm_timeout must detect suspend timer drift via Date::now() and SUSPEND_DRIFT_ALLOWANCE_MS and call mark_aborted"
+        );
+        assert!(
+            wasm_mod.contains(&format!(
+                "{}{}",
+                "correlation::mark_", "aborted(&abort_slot)"
+            )),
+            "WasmChannel::request must abort the slot on send failure"
+        );
+        let load_fn = wasm_mod
+            .split("fn load(")
+            .nth(1)
+            .expect("BrowserMarkers::load must exist");
+        let load_fn = &load_fn[..load_fn
+            .find("\n        fn store(")
+            .expect("store follows load")];
+        let mem_at = load_fn
+            .find(&format!("{}{}", "IN_MEMORY_", "MARKERS.with("))
+            .expect("BrowserMarkers::load must read IN_MEMORY_MARKERS");
+        let ls_at = load_fn
+            .find(&format!("{}{}", "local_", "storage()"))
+            .expect("BrowserMarkers::load must fall back to localStorage");
+        assert!(
+            mem_at < ls_at,
+            "BrowserMarkers::load must check IN_MEMORY_MARKERS before localStorage so a fresher in-memory marker is never shadowed"
+        );
+        assert!(
+            wasm_mod
+                .matches(&format!("{}{}", "IN_MEMORY_", "MARKERS.with("))
+                .count()
+                >= 2,
+            "BrowserMarkers must BOTH load from and store into thread_local IN_MEMORY_MARKERS"
+        );
     }
 }
