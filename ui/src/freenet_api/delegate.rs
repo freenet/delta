@@ -15,6 +15,7 @@ use freenet_stdlib::client_api::DelegateRequest as StdlibDelegateRequest;
 use freenet_stdlib::prelude::*;
 use std::collections::BTreeMap;
 
+use super::delegate_migration::correlation::ERR_KNOWN_SITES_DECODE_PREFIX;
 use super::delegate_migration::PredecessorCapabilities;
 use crate::state;
 
@@ -270,6 +271,15 @@ pub(crate) fn secret_migration_generation_is_current(generation: u64) -> bool {
 /// UI whether an empty site list means "none" or "not found yet" (#52).
 static CURRENT_KNOWN_SITES_ANSWERED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
+/// Whether a [`save_known_sites`] is waiting for the current delegate's list.
+/// It stays set when the read gets no answer, so the reconnect's own load
+/// finishes the save.
+static KNOWN_SITES_SAVE_PENDING: GlobalSignal<bool> = GlobalSignal::new(|| false);
+
+/// How many times [`save_known_sites`] has been called in this page load.
+/// See [`resave_known_sites_if_saved_since`].
+static KNOWN_SITES_SAVES: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
 // Tombstones let us persist removed prefixes across refreshes WITHOUT
 // changing the delegate WASM schema — the delegate just stores/returns
 // the Vec<KnownSiteRecord> as-is; the UI interprets sentinel entries via
@@ -466,13 +476,52 @@ pub fn store_signing_key(key_bytes: &[u8; 32], prefix: Option<&str>) {
     send_delegate_request(&request);
 }
 
-/// Save the current known sites list to the delegate for persistence.
+/// Save this tab's known sites to the current delegate, keeping stored sites
+/// this tab has not seen.
+///
+/// `StoreKnownSites` replaces the whole stored list, and this tab's copy can be
+/// out of date: "Move to my peer" and other Delta tabs write the list too. So
+/// this only asks for the stored list. The reply lands in the `KnownSites` arm
+/// of [`handle_delegate_response`], which merges it into this tab under the
+/// usual rules (what this tab holds or has removed wins, anything else is
+/// added) and then calls [`store_pending_known_sites`].
+///
+/// The delegate has no merge request, and adding one would re-key it, so a
+/// write landing between that read and our store is still lost. That gap is
+/// one round trip; before, it was the life of the tab.
+pub fn save_known_sites() {
+    *KNOWN_SITES_SAVE_PENDING.write() = true;
+    *KNOWN_SITES_SAVES.write() += 1;
+    load_known_sites();
+}
+
+/// Finish a pending [`save_known_sites`]. Call only once the current delegate's
+/// list has been merged into `SITES` and `REMOVED_PREFIXES`.
+fn store_pending_known_sites() {
+    if KNOWN_SITES_SAVE_PENDING.with_mut(std::mem::take) {
+        store_known_sites();
+    }
+}
+
+/// Save again if anything was saved after `KNOWN_SITES_SAVES` read `mark`.
+///
+/// The secret migration does its own read-merge-write of the same list. If its
+/// read is answered before a save's store arrives, its store lands second and
+/// drops what that save added, so the migration calls this when it is done.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn resave_known_sites_if_saved_since(mark: u64) {
+    if *KNOWN_SITES_SAVES.peek() != mark {
+        save_known_sites();
+    }
+}
+
+/// Replace the delegate's stored list with this tab's sites and removals.
 ///
 /// Tombstones for removed sites are stored alongside real entries (using a
 /// sentinel name) so that deletions survive a page refresh. Without this,
 /// a legacy delegate responding with old KnownSites could resurrect sites
 /// the user explicitly removed.
-pub fn save_known_sites() {
+fn store_known_sites() {
     let sites = state::SITES.read();
     let mut records: Vec<delta_core::KnownSiteRecord> = sites
         .values()
@@ -1277,6 +1326,9 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     // is set) or merged into a fresh migration path.
                     if !is_legacy {
                         *CURRENT_KNOWN_SITES_ANSWERED.write() = true;
+                        // Before the migration starts, so that its own read of
+                        // the list already sees this save.
+                        store_pending_known_sites();
                         // The `freenet-migrate` secret carry-forward is started
                         // from the SAME arm, and nowhere else, so it inherits the
                         // ordering invariant documented in AGENTS.md
@@ -1303,6 +1355,11 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                 }
                 DelegateResponse::Error(e) => {
                     log(&format!("Delta: delegate error: {e}"));
+                    // The stored list cannot be read, so there is nothing to
+                    // merge and a pending save would never complete. Replace it.
+                    if !is_legacy && e.starts_with(ERR_KNOWN_SITES_DECODE_PREFIX) {
+                        store_pending_known_sites();
+                    }
                 }
             }
         }
@@ -1610,6 +1667,7 @@ pub fn start_delegate_secret_migration() {
         // predecessor is probed even when that predecessor's own known-sites
         // list is empty or unsupported.
         let known_prefixes: Vec<String> = state::SITES.read().keys().cloned().collect();
+        let saves_before = *KNOWN_SITES_SAVES.peek();
 
         wasm_bindgen_futures::spawn_local(async move {
             let channel = migration::wasm_transport::WasmChannel::new(generation);
@@ -1637,6 +1695,7 @@ pub fn start_delegate_secret_migration() {
                 );
                 return;
             }
+            resave_known_sites_if_saved_since(saves_before);
             if migration::report_may_seal_page_load(&report, observed_legacy_generations_mask())
                 && matches!(
                     &*super::connection::CONNECTION_STATUS.read(),
@@ -1724,8 +1783,21 @@ fn send_to_delegate_key(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        #[cfg(test)]
+        SENT_REQUESTS.with(|sent| {
+            sent.borrow_mut()
+                .push((delegate_key.clone(), request.clone()))
+        });
         let _ = (request, delegate_key, on_send_failure);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`send_to_delegate_key`] would have sent, so native tests can play
+    /// the delegate. Each test runs on its own thread.
+    static SENT_REQUESTS: std::cell::RefCell<Vec<(DelegateKey, delta_core::DelegateRequest)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Restore known sites from delegate-persisted records.
@@ -2886,6 +2958,21 @@ mod tests {
                 && ping_at < seal_at,
             "start_delegate_secret_migration must latch, run walk, check report, verify liveness, then seal"
         );
+        let mark_saves_at = secret
+            .find(&format!(
+                "{}{}",
+                "saves_before = *KNOWN_", "SITES_SAVES.peek()"
+            ))
+            .expect("start_delegate_secret_migration must note the saves made before the walk");
+        let resave_at = secret
+            .find(&format!(
+                "{}{}",
+                "resave_known_sites_", "if_saved_since(saves_before)"
+            ))
+            .expect(
+                "start_delegate_secret_migration must redo saves its walk may have overwritten",
+            );
+        assert!(mark_saves_at < spawn_at && chan_at < resave_at);
         let post_ping = &secret[ping_at..seal_at];
         assert!(
             post_ping.contains(&format!(
@@ -3152,5 +3239,313 @@ mod tests {
             "an interrupted secret-migration walk must see its generation invalidated"
         );
         assert!(secret_migration_generation_is_current(second));
+    }
+}
+
+/// The known-sites save, driven through the real `state` entry points and the
+/// real response handler against a stand-in for the site delegate. The case
+/// that matters is a tab left open while "Move to my peer" adds sites to the
+/// stored list.
+#[cfg(test)]
+mod known_sites_save_tests {
+    use super::*;
+    use delta_core::{DelegateRequest, KnownSiteRecord};
+
+    // Real prefixes must be 10 base58 characters or `visit_site` refuses them.
+    const IN_TAB: &str = "AAAAAAAAAA";
+    const MOVED: &str = "BBBBBBBBBB";
+    const ADDED: &str = "CCCCCCCCCC";
+
+    fn record(prefix: &str, name: &str) -> KnownSiteRecord {
+        KnownSiteRecord {
+            prefix: prefix.to_string(),
+            name: name.to_string(),
+            is_owner: true,
+            contract_key_b58: Some(state::contract_key_from_prefix(prefix).encoded_contract_id()),
+        }
+    }
+
+    /// The current delegate, as far as `delta:known_sites` goes: a store
+    /// replaces the whole list, exactly like the shipped WASM.
+    #[derive(Default)]
+    struct FakeDelegate {
+        stored: Vec<KnownSiteRecord>,
+        stores: usize,
+    }
+
+    impl FakeDelegate {
+        fn holding(stored: Vec<KnownSiteRecord>) -> Self {
+            Self { stored, stores: 0 }
+        }
+
+        /// Answer everything the tab has sent, until it stops sending.
+        fn answer_all(&mut self) {
+            for _ in 0..20 {
+                let sent = take_sent();
+                if sent.is_empty() {
+                    return;
+                }
+                for request in sent {
+                    match request {
+                        DelegateRequest::GetKnownSites => {
+                            reply(DelegateResponse::KnownSites(self.stored.clone()))
+                        }
+                        DelegateRequest::StoreKnownSites { sites } => {
+                            self.stored = sites;
+                            self.stores += 1;
+                            reply(DelegateResponse::SitesStored);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("the tab and the delegate never stopped talking");
+        }
+
+        fn live(&self) -> Vec<(&str, &str)> {
+            let mut live: Vec<_> = self
+                .stored
+                .iter()
+                .filter(|r| !r.is_tombstone())
+                .map(|r| (r.prefix.as_str(), r.name.as_str()))
+                .collect();
+            live.sort();
+            live
+        }
+
+        fn removed(&self) -> Vec<&str> {
+            self.stored
+                .iter()
+                .filter(|r| r.is_tombstone())
+                .map(|r| r.prefix.as_str())
+                .collect()
+        }
+    }
+
+    /// Requests sent to the CURRENT delegate since the last call.
+    fn take_sent() -> Vec<DelegateRequest> {
+        let current = current_delegate_key();
+        SENT_REQUESTS
+            .with(|sent| std::mem::take(&mut *sent.borrow_mut()))
+            .into_iter()
+            .filter(|(key, _)| *key == current)
+            .map(|(_, request)| request)
+            .collect()
+    }
+
+    fn reply_from(key: DelegateKey, response: DelegateResponse) {
+        let mut payload = Vec::new();
+        into_writer(&response, &mut payload).unwrap();
+        handle_delegate_response(
+            key,
+            vec![OutboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(payload),
+            )],
+        );
+    }
+
+    fn reply(response: DelegateResponse) {
+        reply_from(current_delegate_key(), response);
+    }
+
+    /// Run `test` as one browser tab: fresh signals, no component tree.
+    fn in_tab(test: impl FnOnce()) {
+        let mut dom = VirtualDom::new(|| rsx! {});
+        dom.rebuild_in_place();
+        dom.in_runtime(test);
+    }
+
+    /// A tab that loaded while the delegate held only `IN_TAB`, after which
+    /// the import added `MOVED` to the stored list behind its back.
+    fn stale_tab() -> FakeDelegate {
+        let mut delegate = FakeDelegate::holding(vec![record(IN_TAB, "In tab")]);
+        load_known_sites();
+        delegate.answer_all();
+        assert!(state::SITES.read().contains_key(IN_TAB), "fixture: loaded");
+        assert_eq!(delegate.stores, 0, "loading alone must not write");
+        delegate.stored.push(record(MOVED, "Moved"));
+        delegate
+    }
+
+    #[test]
+    fn adding_a_site_in_a_stale_tab_keeps_the_moved_site() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            assert_eq!(
+                delegate.live(),
+                [(IN_TAB, "In tab"), (MOVED, "Moved"), (ADDED, "Loading...")]
+            );
+            // The tab learns about it too, still as the owner.
+            let sites = state::SITES.read();
+            assert!(sites[MOVED].role == state::SiteRole::Owner);
+        });
+    }
+
+    #[test]
+    fn renaming_a_site_in_a_stale_tab_keeps_the_moved_site_and_the_new_name() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::rename_site(IN_TAB, "Renamed".to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(IN_TAB, "Renamed"), (MOVED, "Moved")]);
+        });
+    }
+
+    #[test]
+    fn removing_a_site_in_a_stale_tab_removes_only_that_site() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::remove_site(IN_TAB);
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(MOVED, "Moved")]);
+            assert_eq!(delegate.removed(), [IN_TAB]);
+            assert!(!state::SITES.read().contains_key(IN_TAB));
+
+            // And it stays removed through a later save from the same tab.
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(MOVED, "Moved"), (ADDED, "Loading...")]);
+            assert_eq!(delegate.removed(), [IN_TAB]);
+        });
+    }
+
+    #[test]
+    fn a_removal_the_tab_never_saw_is_kept() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            delegate
+                .stored
+                .push(KnownSiteRecord::tombstone("DDDDDDDDDD"));
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.removed(), ["DDDDDDDDDD"]);
+        });
+    }
+
+    #[test]
+    fn adding_a_removed_site_back_beats_its_stored_removal() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::remove_site(IN_TAB);
+            delegate.answer_all();
+            state::visit_site(IN_TAB.to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(IN_TAB, "Loading..."), (MOVED, "Moved")]);
+            assert!(delegate.removed().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_site_added_before_the_first_load_does_not_replace_the_stored_list() {
+        in_tab(|| {
+            let mut delegate = FakeDelegate::holding(vec![record(IN_TAB, "In tab")]);
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(IN_TAB, "In tab"), (ADDED, "Loading...")]);
+        });
+    }
+
+    #[test]
+    fn a_legacy_contribution_does_not_replace_the_stored_list() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            let newest = legacy_delegate_key(LEGACY_DELEGATES.len() - 1);
+            reply_from(
+                newest,
+                DelegateResponse::KnownSites(vec![record(ADDED, "Legacy")]),
+            );
+            delegate.answer_all();
+            assert_eq!(
+                delegate.live(),
+                [(IN_TAB, "In tab"), (MOVED, "Moved"), (ADDED, "Legacy")]
+            );
+        });
+    }
+
+    /// The node never answers the read (the socket dropped). Writing blind
+    /// would drop the moved site, so the save waits for the reconnect, which
+    /// reads the list again.
+    #[test]
+    fn a_save_whose_read_is_lost_is_written_after_the_next_load() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::visit_site(ADDED.to_string());
+            let lost = take_sent();
+            assert!(
+                !lost
+                    .iter()
+                    .any(|r| matches!(r, DelegateRequest::StoreKnownSites { .. })),
+                "must not write before reading the stored list"
+            );
+
+            load_known_sites();
+            delegate.answer_all();
+            assert_eq!(
+                delegate.live(),
+                [(IN_TAB, "In tab"), (MOVED, "Moved"), (ADDED, "Loading...")]
+            );
+        });
+    }
+
+    #[test]
+    fn an_unreadable_stored_list_does_not_block_saving() {
+        in_tab(|| {
+            state::visit_site(ADDED.to_string());
+            take_sent();
+            // An unrelated error must not release the save.
+            reply(DelegateResponse::Error("stored key is not 32 bytes".into()));
+            assert!(take_sent().is_empty());
+
+            reply(DelegateResponse::Error(
+                "deserialize known sites: bad CBOR".into(),
+            ));
+            let mut delegate = FakeDelegate::default();
+            for request in take_sent() {
+                if let DelegateRequest::StoreKnownSites { sites } = request {
+                    delegate.stored = sites;
+                }
+            }
+            assert_eq!(delegate.live(), [(ADDED, "Loading...")]);
+        });
+    }
+
+    /// A predecessor's answer says nothing about what the current delegate
+    /// holds, so it must not release the save.
+    #[test]
+    fn a_legacy_answer_does_not_release_a_pending_save() {
+        in_tab(|| {
+            state::visit_site(ADDED.to_string());
+            take_sent();
+            reply_from(
+                legacy_delegate_key(LEGACY_DELEGATES.len() - 1),
+                DelegateResponse::KnownSites(vec![record(IN_TAB, "Legacy")]),
+            );
+            assert!(!take_sent()
+                .iter()
+                .any(|r| matches!(r, DelegateRequest::StoreKnownSites { .. })));
+        });
+    }
+
+    #[test]
+    fn a_save_the_migration_overwrote_is_written_again() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            let mark = *KNOWN_SITES_SAVES.peek();
+            resave_known_sites_if_saved_since(mark);
+            assert!(take_sent().is_empty(), "nothing saved, nothing to redo");
+
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            // The migration read the list before that save and stores it after.
+            delegate.stored = vec![record(IN_TAB, "In tab"), record(MOVED, "Moved")];
+            resave_known_sites_if_saved_since(mark);
+            delegate.answer_all();
+            assert_eq!(
+                delegate.live(),
+                [(IN_TAB, "In tab"), (MOVED, "Moved"), (ADDED, "Loading...")]
+            );
+        });
     }
 }
