@@ -488,7 +488,11 @@ pub fn store_signing_key(key_bytes: &[u8; 32], prefix: Option<&str>) {
 ///
 /// The delegate has no merge request, and adding one would re-key it, so a
 /// write landing between that read and our store is still lost. That gap is
-/// one round trip; before, it was the life of the tab.
+/// one round trip; before, it was the life of the tab. The cost is that
+/// closing the tab within that round trip loses this save.
+///
+/// For a site both sides know, this tab still wins, so a stale tab can undo
+/// another tab's rename or removal of it.
 pub fn save_known_sites() {
     *KNOWN_SITES_SAVE_PENDING.write() = true;
     *KNOWN_SITES_SAVES.write() += 1;
@@ -1681,6 +1685,10 @@ pub fn start_delegate_secret_migration() {
             )
             .await;
 
+            // Before the generation check: if a disconnect cut the walk short,
+            // the save stays pending and the reconnect's load finishes it.
+            resave_known_sites_if_saved_since(saves_before);
+
             // Only seal Completed when:
             // 1. No disconnect interrupted this generation;
             // 2. The report contains no retryable predecessor or writer faults
@@ -1695,7 +1703,6 @@ pub fn start_delegate_secret_migration() {
                 );
                 return;
             }
-            resave_known_sites_if_saved_since(saves_before);
             if migration::report_may_seal_page_load(&report, observed_legacy_generations_mask())
                 && matches!(
                     &*super::connection::CONNECTION_STATUS.read(),
@@ -1830,11 +1837,15 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
             migrate_per_prefix_signing_key(&prefix);
         }
 
-        // Skip if already loaded (e.g. from hash route), but still fix owner role
-        if state::SITES.read().contains_key(&prefix) {
-            if delta_core::is_site_owned(record.is_owner, &prefix, &OWNER_PREFIXES.read()) {
-                let mut sites = state::SITES.write();
-                if let Some(site) = sites.get_mut(&prefix) {
+        // Skip if already loaded (e.g. from hash route), but still fix owner role.
+        // Check before writing: every save brings a reply through here, and a
+        // `write()` that changes nothing still wakes every subscriber (#69).
+        let loaded_role = state::SITES.read().get(&prefix).map(|s| s.role.clone());
+        if let Some(loaded_role) = loaded_role {
+            if loaded_role != state::SiteRole::Owner
+                && delta_core::is_site_owned(record.is_owner, &prefix, &OWNER_PREFIXES.read())
+            {
+                if let Some(site) = state::SITES.write().get_mut(&prefix) {
                     site.role = state::SiteRole::Owner;
                 }
             }
@@ -2972,7 +2983,16 @@ mod tests {
             .expect(
                 "start_delegate_secret_migration must redo saves its walk may have overwritten",
             );
-        assert!(mark_saves_at < spawn_at && chan_at < resave_at);
+        let interrupted_at = secret
+            .find(&format!(
+                "{}{}",
+                "if !secret_migration_generation_is_", "current(generation)"
+            ))
+            .expect("start_delegate_secret_migration must stop when a disconnect interrupted it");
+        assert!(
+            mark_saves_at < spawn_at && chan_at < resave_at && resave_at < interrupted_at,
+            "an interrupted walk must redo saves too, so the redo comes before the early return"
+        );
         let post_ping = &secret[ping_at..seal_at];
         assert!(
             post_ping.contains(&format!(
@@ -3497,6 +3517,12 @@ mod known_sites_save_tests {
             // An unrelated error must not release the save.
             reply(DelegateResponse::Error("stored key is not 32 bytes".into()));
             assert!(take_sent().is_empty());
+            // Nor must an old delegate's unreadable list.
+            reply_from(
+                legacy_delegate_key(LEGACY_DELEGATES.len() - 1),
+                DelegateResponse::Error("deserialize known sites: bad CBOR".into()),
+            );
+            assert!(take_sent().is_empty());
 
             reply(DelegateResponse::Error(
                 "deserialize known sites: bad CBOR".into(),
@@ -3547,5 +3573,61 @@ mod known_sites_save_tests {
                 [(IN_TAB, "In tab"), (MOVED, "Moved"), (ADDED, "Loading...")]
             );
         });
+    }
+
+    /// The import can store an owner record for a site this tab only visits.
+    #[test]
+    fn saving_keeps_ownership_the_import_added_to_a_visited_site() {
+        in_tab(|| {
+            let mut visited = record(IN_TAB, "In tab");
+            visited.is_owner = false;
+            let mut delegate = FakeDelegate::holding(vec![visited]);
+            load_known_sites();
+            delegate.answer_all();
+            assert!(state::SITES.read()[IN_TAB].role == state::SiteRole::Visitor);
+
+            delegate.stored = vec![record(IN_TAB, "In tab")];
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            let stored = delegate.stored.iter().find(|r| r.prefix == IN_TAB);
+            assert!(stored.unwrap().is_owner);
+        });
+    }
+
+    #[test]
+    fn a_finished_save_is_not_repeated_by_later_loads() {
+        in_tab(|| {
+            let mut delegate = stale_tab();
+            state::visit_site(ADDED.to_string());
+            delegate.answer_all();
+            assert_eq!(delegate.stores, 1);
+            load_known_sites();
+            delegate.answer_all();
+            assert_eq!(delegate.stores, 1);
+        });
+    }
+
+    /// `store_known_sites` replaces the stored list with whatever this tab
+    /// holds, so only the function that runs after the merge may call it.
+    #[test]
+    fn only_the_merged_save_replaces_the_stored_list() {
+        let src = include_str!("delegate.rs");
+        let production = &src[..src
+            .find(&format!("{}{}", "#[cfg(test)]\nmod ", "tests"))
+            .expect("test module marker")];
+        let calls = production
+            .lines()
+            .filter(|l| l.trim() == format!("{}{}", "store_known_", "sites();"))
+            .count();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            production
+                .matches(&format!(
+                    "{}{}",
+                    "DelegateRequest::StoreKnown", "Sites { sites:"
+                ))
+                .count(),
+            1
+        );
     }
 }
