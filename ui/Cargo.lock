@@ -678,7 +678,7 @@ dependencies = [
  "ed25519-dalek",
  "freenet-scaffold",
  "freenet-scaffold-macro",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.4",
  "serde",
 ]
 
@@ -720,7 +720,7 @@ dependencies = [
  "dioxus",
  "ed25519-dalek",
  "freenet-migrate",
- "freenet-stdlib",
+ "freenet-stdlib 0.12.4",
  "futures-channel",
  "futures-util",
  "getrandom 0.2.17",
@@ -1427,6 +1427,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "freenet-macros"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "033a1d7ad74d3429a7e404ef0a478d5189087dd3fd99d813951776c2923b183e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "freenet-migrate"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1437,7 +1448,7 @@ dependencies = [
  "ciborium",
  "ed25519-dalek",
  "freenet-scaffold",
- "freenet-stdlib",
+ "freenet-stdlib 0.8.5",
  "serde",
  "serde_with",
 ]
@@ -1464,9 +1475,9 @@ dependencies = [
 
 [[package]]
 name = "freenet-stdlib"
-version = "0.8.3"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ce69f7b87ca5fedb784da0194e26a3315bc23b11e346f7a8413c48abdcac73f"
+checksum = "b62aeba7634d1ae5c2d02f78db33ee40442511858275be5be2099d24a13b2559"
 dependencies = [
  "bincode",
  "blake3",
@@ -1475,7 +1486,31 @@ dependencies = [
  "bytes",
  "chrono",
  "flatbuffers",
- "freenet-macros",
+ "freenet-macros 0.2.0",
+ "futures",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "freenet-stdlib"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c22b0c2942bb0263ef559e1c0fa8378e04d727db24b3e3fc975a37aa4bd392dc"
+dependencies = [
+ "bincode",
+ "blake3",
+ "bs58",
+ "byteorder",
+ "bytes",
+ "chrono",
+ "flatbuffers",
+ "freenet-macros 0.3.2",
  "futures",
  "js-sys",
  "semver",

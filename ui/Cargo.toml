@@ -51,7 +51,7 @@ futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Freenet
-freenet-stdlib = { version = "0.8.3", features = ["contract", "net"] }
+freenet-stdlib = { version = "0.12.4", features = ["contract", "net"] }
 # Shared contract/delegate upgrade-migration machinery, used for BOTH halves:
 #
 #   * contracts — the sans-IO `driver` (ProbeDriver / ProbeStateOps /
