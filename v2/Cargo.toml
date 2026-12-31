@@ -12,7 +12,7 @@ bs58 = "0.5.1"
 ciborium = "0.2.2"
 delta-core = { path = "../v1/common" }
 delta-site-v2 = { path = "site" }
-ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc"] }
 # Pinned exactly: its key derivation and encodings decide every site's address.
 freenet-crypto = { version = "=0.1.1", default-features = false, features = ["serde"] }
 freenet-stdlib = { version = "0.8.3", features = ["contract"] }
