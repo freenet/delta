@@ -1,0 +1,36 @@
+# A workspace of its own, with its own Cargo.lock. A contract's WASM decides the
+# address of every site, and it changes with any dependency version. Kept apart,
+# neither this format nor the first one can move the other's sites, and nor can
+# an update of the UI's dependencies.
+[workspace]
+members = ["site", "contract"]
+resolver = "2"
+
+[workspace.dependencies]
+blake3 = { version = "1.5.3", default-features = false }
+bs58 = "0.5.1"
+ciborium = "0.2.2"
+delta-core = { path = "../common" }
+delta-site-v2 = { path = "site" }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+# Pinned exactly: its key derivation and encodings decide every site's address.
+freenet-crypto = { version = "=0.1.1", default-features = false, features = ["serde"] }
+freenet-stdlib = { version = "0.8.3", features = ["contract"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11.15"
+zeroize = { version = "1.8", default-features = false }
+
+[profile.release]
+opt-level = 'z'
+lto = true
+codegen-units = 1
+panic = 'abort'
+strip = true
+
+# Nearly all the time goes into checking signatures.
+[profile.release.package."*"]
+opt-level = 3
+
+# Unoptimized ML-DSA and SLH-DSA make the tests very slow.
+[profile.dev.package."*"]
+opt-level = 2
