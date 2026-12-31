@@ -10,7 +10,7 @@ resolver = "2"
 blake3 = { version = "1.5.3", default-features = false }
 bs58 = "0.5.1"
 ciborium = "0.2.2"
-delta-core = { path = "../common" }
+delta-core = { path = "../v1/common" }
 delta-site-v2 = { path = "site" }
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
 # Pinned exactly: its key derivation and encodings decide every site's address.

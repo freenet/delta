@@ -98,8 +98,7 @@ pub fn AddSiteDialog() -> Element {
                                 class: "w-full px-4 py-3 bg-panel-warm border border-border-light rounded-lg text-text outline-none focus:border-accent text-sm font-mono tracking-wider",
                                 r#type: "text",
                                 value: "{contract_id}",
-                                placeholder: "8uYFEDnGJk",
-                                maxlength: "10",
+                                placeholder: "Fui9iuzVsP7egidPwKXE3uncyB26TgjKV",
                                 autofocus: true,
                                 oninput: move |evt| contract_id.set(evt.value().to_string()),
                                 onkeypress: move |evt| {
@@ -113,7 +112,7 @@ pub fn AddSiteDialog() -> Element {
                             }
                         }
                         p { class: "text-xs text-text-muted-light",
-                            "Enter the 10-character site code to browse it."
+                            "Enter the site code: 33 characters, or 10 for an older site."
                         }
                         div { class: "flex gap-3 pt-2",
                             button {
@@ -146,7 +145,7 @@ pub fn AddSiteDialog() -> Element {
                             textarea {
                                 class: "w-full h-32 px-4 py-3 bg-panel-warm border border-border-light rounded-lg text-text outline-none focus:border-accent text-xs font-mono",
                                 value: "{import_token}",
-                                placeholder: "-----BEGIN DELTA SITE KEY-----\n...\n-----END DELTA SITE KEY-----",
+                                placeholder: "-----BEGIN DELTA SITE KEY V2-----\n...\n-----END DELTA SITE KEY V2-----",
                                 oninput: move |evt| {
                                     import_token.set(evt.value().to_string());
                                     import_error.set(None);

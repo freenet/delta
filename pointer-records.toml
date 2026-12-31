@@ -55,12 +55,20 @@ code_hash = "90bc44f4f2e76aeb5aec732920c1d73ffa3d108f6e661ad84474774b246fabe3"
 state = "0000000190bc44f4f2e76aeb5aec732920c1d73ffa3d108f6e661ad84474774b246fabe359b78970b1853843340b8862e2330ad946f02fd801e44803d81e1de4a3b583909d74277582215312ccb196e0faadeda0365b4b0b25a9bf32083e5a4b40ca8507"
 
 [[record]]
+app_id = "delta.site-contract-v2"
+wasm_path = "ui/public/contracts/site_contract_v2.wasm"
+pointer_key = "Aty3itvwwkT9eFW2eDrUFdCqSaRXuxRmRonnyr8DaJid"
+version = 1
+code_hash = "f73d2e0025d18d27e353f45a80e1e7e77e5fcdac315bc81160b9dc6ee0c0b8eb"
+state = "00000001f73d2e0025d18d27e353f45a80e1e7e77e5fcdac315bc81160b9dc6ee0c0b8eb058ce8b24e6a449b9c39eab56b3646a7ea19e2a228095072f606263c3f0d7e407db5f1f3b1fcea67fba667259e588439d3d5c56cae3dcc5a40a8f094674c7401"
+
+[[record]]
 app_id = "delta.site-delegate"
 wasm_path = "ui/public/contracts/site_delegate.wasm"
 pointer_key = "ES2hnErmSh9Aip4862ZDKQCNvMeryfhj6b7FfpP5qmyZ"
-version = 1
-code_hash = "06b7e80f59412b47e86f175547104eb20801642c4b06d2d2b4c4ac759b4f848e"
-state = "0000000106b7e80f59412b47e86f175547104eb20801642c4b06d2d2b4c4ac759b4f848ed251f56ff33d25530d9527079e9367014e4f1552515b86a8a28047c41cb67cd4e71568c1c1e3327a8ec3c9b8eefa2233e376f9cc6f5a33abecf43a8ef17c020b"
+version = 2
+code_hash = "386466880f5ea96a279146f9c0f658ae18a4bd74c8b0736e715b3d6296ab9a07"
+state = "00000002386466880f5ea96a279146f9c0f658ae18a4bd74c8b0736e715b3d6296ab9a07d8981c943559cf86387c06775a0b38a15f58ad57dbe9ae09ad7bedc5eda6b363049d7abd0f45639d133c1a71f7044bf4423789df17ab32c10602ba5fc20acd0a"
 # SCOPE, and it matters most here. Resolving this pointer tells you the
 # delegate's current key. It does NOT tell you the user's secrets came with it:
 # delegate secrets move only when Delta's own UI has run on that user's node, so

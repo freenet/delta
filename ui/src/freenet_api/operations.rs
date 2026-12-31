@@ -20,7 +20,7 @@ const SITE_CONTRACT_WASM: &[u8] = include_bytes!("../../public/contracts/site_co
 // generated from `legacy_contracts.toml` by `ui/build.rs`.
 //
 // Every release commit that changes `site_contract.wasm` (including
-// incidental rebuilds caused by touching `common/`) must first record
+// incidental rebuilds caused by touching `v1/common/`) must first record
 // the committed WASM hash via `./scripts/add-contract-migration.sh`
 // and commit the updated `legacy_contracts.toml`. Without this, users
 // of the previous release whose delegate-stored `contract_key_b58`
@@ -143,6 +143,9 @@ pub fn handle_response(response: HostResponse) {
 }
 
 fn handle_contract_response(response: ContractResponse) {
+    let Some(response) = super::second_format::take_response(response) else {
+        return;
+    };
     match response {
         ContractResponse::GetResponse { key, state, .. } => {
             let key_b58 = key.encoded_contract_id();
@@ -450,6 +453,8 @@ fn handle_site_state(key: ContractKey, state_bytes: &[u8]) -> bool {
                     state: site_state,
                     owner_pubkey,
                     contract_key: Some(key),
+                    second: None,
+                    moved_to: None,
                 },
             );
             true
@@ -467,6 +472,7 @@ fn handle_site_state(key: ContractKey, state_bytes: &[u8]) -> bool {
     if let Some(site) = state::SITES.read().get(&prefix) {
         super::delegate::backup_site_state(&prefix, &site.state);
     }
+    super::moving::check_old_site(&prefix);
 
     // If this is the currently selected site, re-select to pick up
     // pending page from hash route and update title.
@@ -587,6 +593,8 @@ fn handle_site_delta(key: ContractKey, delta_bytes: &[u8]) {
             }
         }
     }
+    drop(sites);
+    super::moving::check_old_site(&prefix);
 }
 
 /// Subscribe to a site contract to receive live updates.
@@ -1465,7 +1473,7 @@ pub fn update_site(contract_key: &ContractKey, delta: &delta_core::SiteStateDelt
 /// Send a request via the WebApi. The closure receives a mutable reference
 /// to the WebApi and must construct the ClientRequest inside (to avoid
 /// lifetime issues with ClientRequest's borrowed data).
-fn send<F>(f: F)
+pub(super) fn send<F>(f: F)
 where
     F: FnOnce(
             &mut freenet_stdlib::client_api::WebApi,

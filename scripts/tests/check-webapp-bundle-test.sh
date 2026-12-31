@@ -178,6 +178,7 @@ make_bundle() { # echoes an archive path for a well-formed bundle
         > "$dir/src/assets/$WASM_NAME"
     printf '<svg/>\n' > "$dir/src/assets/$FAVICON_NAME"
     printf 'contract\n' > "$dir/src/contracts/site_contract.wasm"
+    printf 'contract v2\n' > "$dir/src/contracts/site_contract_v2.wasm"
     printf 'delegate\n' > "$dir/src/contracts/site_delegate.wasm"
     printf 'body{}\n' > "$dir/src/styles.css"
     printf 'body{}\n' > "$dir/src/main.css"
@@ -303,7 +304,7 @@ rm -rf "$(dirname "$a")"
 # possibility, and contracts/*.wasm cannot be covered by reachability: their
 # names appear nowhere in the bundle, because the app builds the path at run
 # time. Checked by presence instead.
-for required in contracts/site_contract.wasm contracts/site_delegate.wasm styles.css main.css; do
+for required in contracts/site_contract.wasm contracts/site_contract_v2.wasm contracts/site_delegate.wasm styles.css main.css; do
     a=$(make_bundle)
     d="$(dirname "$a")/src"
     rm "$d/$required"
@@ -366,6 +367,18 @@ rm "$d/index.html"
 retar "$a"
 check_refusal "no index.html: REFUSE" "$a" "missing 1 file(s) the app needs"
 rm -rf "$(dirname "$a")"
+
+# The archive in target/webapp must be made from the build in ui/target/dx.
+a=$(make_bundle)
+d="$(dirname "$a")"
+build="$d/repo/ui/target/dx/delta-ui/release/web/public"
+mkdir -p "$d/repo/target/webapp" "$(dirname "$build")"
+cp "$a" "$d/repo/target/webapp/webapp.tar.xz"
+cp -r "$d/src" "$build"
+check "archive of the build on disk: proceed" 0 "$(run_gate "$d/repo/target/webapp/webapp.tar.xz")"
+mv "$build/assets/$JS_NAME" "$build/assets/delta-ui-dxh5741e00000000.js"
+check_refusal "archive of an earlier build: REFUSE" "$d/repo/target/webapp/webapp.tar.xz" "this archive is stale"
+rm -rf "$d"
 
 # Fail closed: no archive at all is a refusal, never a skip.
 check_refusal "archive does not exist: REFUSE" "/nonexistent/webapp.tar.xz" "no such archive"

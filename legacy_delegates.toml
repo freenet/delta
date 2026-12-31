@@ -10,7 +10,7 @@
 #   delegate_key = BLAKE3(code_hash_bytes) — the delegate key (hex, 64 chars)
 #
 # To add a new entry:  ./scripts/add-migration.sh VERSION "DESCRIPTION"
-# To validate entries: cargo test -p delta-ui the_baked_delegate_registry
+# To validate entries: cargo test --manifest-path ui/Cargo.toml the_baked_delegate_registry
 # To sync WASMs:       ./scripts/sync-wasm.sh
 
 [[entry]]
@@ -82,3 +82,10 @@ description = "Before freenet-stdlib 0.8.3 bump (inbound-WS FileReader leak fix;
 date = "2026-07-12"
 delegate_key = "a23b26940bc806503744c0181226d1a49516dac79d098dfac6e471571749496f"
 code_hash = "4d576358229eed2ea567d8c3275776f584a0a66f41b4b05058644da4d4fc56aa"
+
+[[entry]]
+version = "V11"
+description = "Before signing for second-format sites (longer addresses, hybrid signatures)"
+date = "2026-12-31"
+delegate_key = "3a1db19061e164f4665063adb6f89ca9caed035af2f3ebf97e2bad0eda41648a"
+code_hash = "06b7e80f59412b47e86f175547104eb20801642c4b06d2d2b4c4ac759b4f848e"

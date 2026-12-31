@@ -31,17 +31,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            ui/target
+            v1/target
+            v2/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test
+      - name: Formatting, clippy and tests in every workspace
+        run: ./scripts/check-code.sh
 
       - name: Prove the webapp bundle gate can still refuse
         # The gate itself runs on the publish path (inside `bundle-webapp`,
@@ -50,19 +47,11 @@ jobs:
         # is still wired into that path, which is the half that rots silently.
         run: ./scripts/tests/check-webapp-bundle-test.sh
 
-      - name: Check contract builds (WASM)
-        run: ./scripts/build-wasm.sh -p site-contract -p site-delegate
-
-      # v2/ is a workspace of its own, so the steps above do not reach it.
-      - name: Second site format (v2/)
-        run: |
-          cargo fmt --manifest-path v2/Cargo.toml --all --check
-          cargo clippy --manifest-path v2/Cargo.toml --locked --workspace --all-targets --features delta-site-v2/client -- -D warnings
-          cargo test --manifest-path v2/Cargo.toml --locked --workspace --features delta-site-v2/client
-          ./scripts/build-wasm.sh --manifest-path v2/Cargo.toml --locked -p site-contract-v2
+      - name: Check contract and delegate builds (WASM)
+        run: ./scripts/build-wasm.sh -p site-contract -p site-contract-v2 -p site-delegate
 
       - name: Check UI builds (WASM)
-        run: cargo check -p delta-ui --target wasm32-unknown-unknown
+        run: cargo check --manifest-path ui/Cargo.toml --locked --target wasm32-unknown-unknown
 
   migration-check:
     name: Delegate migration safety
@@ -92,6 +81,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            ui/target
+            v1/target
+            v2/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 

@@ -58,7 +58,11 @@ version: 2
 
 updates:
   - package-ecosystem: "cargo"
-    directory: "/"
+    # The delegate and the UI. Not v1 and v2: their dependencies decide the
+    # addresses of existing sites. Security updates still cover them.
+    directories:
+      - "/"
+      - "/ui"
     schedule:
       interval: "monthly"
     cooldown:

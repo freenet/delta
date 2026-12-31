@@ -1,38 +1,20 @@
+# A workspace of its own, so that a change to the delegate's dependencies cannot
+# change a site contract's WASM, and with it the address of every site.
 [workspace]
-members = [
-    "common",
-    "contracts/site-contract",
-    "delegates/site-delegate",
-    "ui",
-]
+members = ["delegates/protocol", "delegates/site-delegate"]
+exclude = ["ui", "v1", "v2"]
 resolver = "2"
 
 [workspace.dependencies]
-# Serialization
 ciborium = "0.2.2"
-serde = { version = "1.0", features = ["derive"] }
-
-# Cryptography
+delta-core = { path = "v1/common" }
+delta-delegate-protocol = { path = "delegates/protocol" }
+delta-site-v2 = { path = "v2/site", features = ["client"] }
 ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "serde"] }
-blake3 = { version = "1.5.3", features = ["serde"] }
-bs58 = "0.5.1"
-
-# Utilities
-rand = { version = "0.8.5", features = ["getrandom"], default-features = true }
-getrandom = { version = "0.2.16", features = ["js"] }
-chrono = { version = "0.4", features = ["serde"] }
-
-# Freenet
-freenet-scaffold = "0.2.2"
-freenet-scaffold-macro = "0.2.2"
 freenet-stdlib = { version = "0.8.3", features = ["contract"] }
-
-# Internal
-delta-core = { path = "common", package = "delta-core" }
-
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11.15"
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [profile.release]
 opt-level = 'z'
@@ -41,16 +23,11 @@ codegen-units = 1
 panic = 'abort'
 strip = true
 
+# Nearly all the time goes into making keys and signatures, and a node stops a
+# delegate call that takes too long.
 [profile.release.package."*"]
-opt-level = 'z'
+opt-level = 3
 
-# markdown 1.0.0 (the latest release) plus parser fixes that upstream has not
-# released (wooorm/markdown-rs GH-22, GH-23, GH-31, GH-79, #206, #263, #267, and
-# one more), and an indexed edit map that makes parsing a long document linear
-# rather than quadratic in its length. The same branch River pins, one commit
-# later. Drop this only once a release contains all of them;
-# ui/src/components/markdown_render.rs `malformed_markdown_renders_without_panicking`
-# fails if a parser fix is missing.
-# https://github.com/freenet/markdown-rs/commits/freenet/panic-fixes
-[patch.crates-io]
-markdown = { git = "https://github.com/freenet/markdown-rs", rev = "c0646ed72010008a3ea92bf52be43082a09bdd12" }
+# Unoptimized ML-DSA and SLH-DSA make the tests very slow.
+[profile.dev.package."*"]
+opt-level = 2

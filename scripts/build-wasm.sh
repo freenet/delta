@@ -1,5 +1,8 @@
 #!/bin/bash
-# Reproducible WASM build for site-contract and site-delegate.
+# Reproducible WASM build for the site contracts and the delegate.
+#
+# Usage: build-wasm.sh -p <package> [-p <package>]...
+# The WASMs go to target/wasm32-unknown-unknown/release/ in the repo root.
 #
 # Produces byte-identical WASM regardless of the checkout path, $HOME, or
 # cargo/rustup installation location by remapping absolute paths to stable
@@ -32,4 +35,18 @@ REMAP="$REMAP --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup-home"
 
 export RUSTFLAGS="${RUSTFLAGS:-} $REMAP"
 
-cargo build --release --target wasm32-unknown-unknown "$@"
+[ $# -gt 0 ] || { echo "usage: $0 -p <package> [-p <package>]..." >&2; exit 1; }
+while [ $# -gt 0 ]; do
+    [ "$1" = -p ] && [ $# -ge 2 ] || { echo "unexpected argument: $1" >&2; exit 1; }
+    # Each has a workspace of its own, so that no other package's dependencies
+    # can change its bytes.
+    case "$2" in
+        site-contract) workspace=v1 ;;
+        site-contract-v2) workspace=v2 ;;
+        site-delegate) workspace=. ;;
+        *) echo "unknown package: $2" >&2; exit 1 ;;
+    esac
+    cargo build --release --locked --target wasm32-unknown-unknown \
+        --manifest-path "$workspace/Cargo.toml" --target-dir "$REPO_ROOT/target" -p "$2"
+    shift 2
+done

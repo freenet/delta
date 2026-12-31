@@ -12,6 +12,8 @@ ciborium.workspace = true
 freenet-stdlib.workspace = true
 serde = { workspace = true, features = ["derive"] }
 delta-core.workspace = true
+delta-delegate-protocol.workspace = true
+delta-site-v2.workspace = true
 ed25519-dalek.workspace = true
 
 [lib]

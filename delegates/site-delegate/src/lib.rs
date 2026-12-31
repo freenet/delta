@@ -2,6 +2,8 @@
 
 use ciborium::{de::from_reader, ser::into_writer};
 use delta_core::{DelegateRequest, DelegateResponse, Page, SignedConfig, SignedPageDeletion};
+use delta_delegate_protocol::{KeySource, SiteAction, SiteReply, SiteRequest};
+use delta_site_v2::{seed_from_v1, SiteDelta, SiteSigner};
 use ed25519_dalek::SigningKey;
 use freenet_stdlib::prelude::{
     delegate, ApplicationMessage, DelegateCtx, DelegateError, DelegateInterface,
@@ -71,8 +73,17 @@ fn handle_app_message(
     ctx: &mut DelegateCtx,
     msg: ApplicationMessage,
 ) -> Result<Vec<OutboundDelegateMsg>, DelegateError> {
-    let request: DelegateRequest = from_reader(msg.payload.as_slice())
-        .map_err(|e| DelegateError::Other(format!("failed to deserialize request: {e}")))?;
+    let request: DelegateRequest = match from_reader(msg.payload.as_slice()) {
+        Ok(request) => request,
+        Err(e) => match from_reader::<SiteRequest, _>(msg.payload.as_slice()) {
+            Ok(request) => return reply(&answer_site_request(ctx, request)),
+            Err(_) => {
+                return Err(DelegateError::Other(format!(
+                    "failed to deserialize request: {e}"
+                )))
+            }
+        },
+    };
 
     let response = match request {
         DelegateRequest::StoreSigningKey { key_bytes, prefix } => {
@@ -183,13 +194,100 @@ fn handle_app_message(
         }
     };
 
+    reply(&response)
+}
+
+fn reply<T: serde::Serialize>(response: &T) -> Result<Vec<OutboundDelegateMsg>, DelegateError> {
     let mut payload = Vec::new();
-    into_writer(&response, &mut payload)
+    into_writer(response, &mut payload)
         .map_err(|e| DelegateError::Other(format!("failed to serialize response: {e}")))?;
 
     Ok(vec![OutboundDelegateMsg::ApplicationMessage(
         ApplicationMessage::new(payload).processed(true),
     )])
+}
+
+/// The delegate's stored secrets, so that tests can use a map.
+trait Secrets {
+    fn read(&self, name: &str) -> Option<Vec<u8>>;
+    #[must_use]
+    fn write(&mut self, name: &str, value: &[u8]) -> bool;
+}
+
+impl Secrets for DelegateCtx {
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        self.get_secret(name.as_bytes())
+    }
+    fn write(&mut self, name: &str, value: &[u8]) -> bool {
+        self.set_secret(name.as_bytes(), value)
+    }
+}
+
+fn answer_site_request(secrets: &mut impl Secrets, request: SiteRequest) -> SiteReply {
+    SiteReply {
+        request_id: request.request_id,
+        result: match request.action {
+            SiteAction::AddSiteKey(source) => add_site_key(secrets, source),
+            SiteAction::SignRecords {
+                site,
+                config,
+                pages,
+            } => load_site_signer(secrets, &site).and_then(|signer| {
+                let mut signed = SiteDelta {
+                    owner: Some(signer.owner().clone()),
+                    config: config.map(|c| signer.sign_config(c)).transpose()?,
+                    ..Default::default()
+                };
+                for page in pages {
+                    let record = signer.sign_page(page.id, page.stamp, page.body)?;
+                    signed.pages.insert(page.id, record);
+                }
+                Ok(signed)
+            }),
+        },
+    }
+}
+
+fn add_site_key(secrets: &mut impl Secrets, source: KeySource) -> Result<SiteDelta, String> {
+    let secret = match source {
+        KeySource::Secret(secret) => *secret.bytes()?,
+        KeySource::OldSite { address, owner } => {
+            let bytes = select_key_bytes(Some(&address), |name| secrets.read(name));
+            let key = parse_signing_key(&bytes.ok_or("no signing key stored for this site")?)?;
+            // The single slot of old versions may hold another site's key.
+            if delta_core::pubkey_to_prefix(&key.verifying_key()) != address {
+                return Err("no signing key stored for this site".into());
+            }
+            if key.verifying_key().to_bytes() != owner {
+                return Err(
+                    "the key on this device is not the one of this copy of the site".into(),
+                );
+            }
+            key.to_bytes()
+        }
+    };
+    let signer = SiteSigner::from_seed(&seed_from_v1(&secret))?;
+    let slot = signing_key_for_prefix(&signer.site().to_string());
+    if !secrets.write(&slot, &secret) {
+        return Err("the node could not store the site's key".into());
+    }
+    Ok(SiteDelta {
+        owner: Some(signer.owner().clone()),
+        ..Default::default()
+    })
+}
+
+/// The signer for the second-format site at `site`, never for another one.
+fn load_site_signer(secrets: &impl Secrets, site: &str) -> Result<SiteSigner, String> {
+    let bytes = secrets
+        .read(&signing_key_for_prefix(site))
+        .ok_or("no signing key stored for this site")?;
+    let secret = parse_signing_key(&bytes)?.to_bytes();
+    let signer = SiteSigner::from_seed(&seed_from_v1(&secret))?;
+    if signer.site().to_string() != site {
+        return Err("the key stored for this site belongs to another one".into());
+    }
+    Ok(signer)
 }
 
 /// Load a signing key. Tries per-prefix first, then falls back to legacy single-key storage.
@@ -393,5 +491,140 @@ mod tests {
         } else {
             panic!("expected DelegateError::Other, got {result:?}");
         }
+    }
+
+    // Second-format sites -----------------------------------------------------
+
+    use delta_delegate_protocol::Secret;
+    use delta_site_v2::{PageBody, SiteConfig, SiteState, UnsignedPage};
+
+    impl Secrets for HashMap<String, Vec<u8>> {
+        fn read(&self, name: &str) -> Option<Vec<u8>> {
+            self.get(name).cloned()
+        }
+        fn write(&mut self, name: &str, value: &[u8]) -> bool {
+            self.insert(name.into(), value.into());
+            true
+        }
+    }
+
+    fn ask(
+        secrets: &mut HashMap<String, Vec<u8>>,
+        action: SiteAction,
+    ) -> Result<SiteDelta, String> {
+        let reply = answer_site_request(
+            secrets,
+            SiteRequest {
+                request_id: 42,
+                action,
+            },
+        );
+        assert_eq!(reply.request_id, 42);
+        reply.result
+    }
+
+    fn sign(site: &str) -> SiteAction {
+        SiteAction::SignRecords {
+            site: site.into(),
+            config: Some(SiteConfig {
+                version: 1,
+                name: "name".into(),
+                description: String::new(),
+                moved_from: None,
+            }),
+            pages: vec![UnsignedPage {
+                id: 1,
+                stamp: 5,
+                body: PageBody::Deleted,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_moved_site_is_signed_with_the_key_of_the_old_one() {
+        let old = SigningKey::from_bytes(&[7; 32]);
+        let prefix = delta_core::pubkey_to_prefix(&old.verifying_key());
+        let site = SiteSigner::from_seed(&seed_from_v1(&[7; 32]))
+            .unwrap()
+            .site();
+        // In its own slot, and in the single slot of old versions.
+        for slot in [&signing_key_for_prefix(&prefix), LEGACY_SIGNING_KEY] {
+            let mut secrets = store(&[(slot, vec![7; 32])]);
+            let from = KeySource::OldSite {
+                address: prefix.clone(),
+                owner: old.verifying_key().to_bytes(),
+            };
+            let added = ask(&mut secrets, SiteAction::AddSiteKey(from)).unwrap();
+            assert!(added.owner.is_some() && added.config.is_none());
+            let signed = ask(&mut secrets, sign(&site.to_string())).unwrap();
+            let state = SiteState::from_delta(&site, signed).unwrap();
+            assert_eq!(state.pages.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_key_is_never_used_for_another_site() {
+        let mut secrets = store(&[(LEGACY_SIGNING_KEY, vec![7; 32])]);
+        let old = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let other = SigningKey::from_bytes(&[8; 32]).verifying_key();
+        for (address, owner) in [
+            ("abcdef1234".into(), old),
+            (delta_core::pubkey_to_prefix(&old), other),
+        ] {
+            let owner = owner.to_bytes();
+            let source = KeySource::OldSite { address, owner };
+            assert!(ask(&mut secrets, SiteAction::AddSiteKey(source)).is_err());
+        }
+        assert_eq!(secrets.len(), 1);
+
+        let new = KeySource::Secret(Secret::new(&[8; 32]));
+        ask(&mut secrets, SiteAction::AddSiteKey(new)).unwrap();
+        let site = |b| {
+            let signer = SiteSigner::from_seed(&seed_from_v1(&[b; 32])).unwrap();
+            signer.site().to_string()
+        };
+        assert!(ask(&mut secrets, sign(&site(8))).is_ok());
+        assert!(ask(&mut secrets, sign(&site(7))).is_err());
+        secrets.insert(signing_key_for_prefix(&site(7)), vec![8; 32]);
+        assert!(ask(&mut secrets, sign(&site(7))).is_err());
+    }
+
+    #[test]
+    fn a_key_that_was_not_stored_is_an_error() {
+        struct Full;
+        impl Secrets for Full {
+            fn read(&self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn write(&mut self, _: &str, _: &[u8]) -> bool {
+                false
+            }
+        }
+        let key = KeySource::Secret(Secret::new(&[8; 32]));
+        assert!(add_site_key(&mut Full, key).is_err());
+    }
+
+    #[test]
+    fn the_two_kinds_of_message_are_never_mistaken_for_each_other() {
+        fn bytes(value: &impl serde::Serialize) -> Vec<u8> {
+            let mut out = vec![];
+            into_writer(value, &mut out).unwrap();
+            out
+        }
+        let new = bytes(&SiteRequest {
+            request_id: 1,
+            action: sign("x"),
+        });
+        assert!(from_reader::<DelegateRequest, _>(new.as_slice()).is_err());
+        assert!(from_reader::<SiteRequest, _>(new.as_slice()).is_ok());
+        let old = bytes(&DelegateRequest::GetKnownSites);
+        assert!(from_reader::<SiteRequest, _>(old.as_slice()).is_err());
+        let new = bytes(&SiteReply {
+            request_id: 1,
+            result: Err("no".into()),
+        });
+        assert!(from_reader::<DelegateResponse, _>(new.as_slice()).is_err());
+        let old = bytes(&DelegateResponse::Error("no".into()));
+        assert!(from_reader::<SiteReply, _>(old.as_slice()).is_err());
     }
 }

@@ -12,9 +12,10 @@ Not running Freenet yet? See the [Freenet quickstart](https://freenet.org/quicks
 
 ## Repository Layout
 
-- `contracts/site-contract` — the site contract (shared state)
+- `v1/contracts/site-contract`: the contract of sites with 10-character addresses
+- `v2`: the contract and types of sites with the longer addresses
 - `delegates/site-delegate` — the site delegate (private state / signing)
-- `common` — shared types used by contract, delegate, and UI
+- `v1/common`: shared types used by the first contract, delegate, and UI
 - `ui` — the Delta web UI
 - `legacy_contracts.toml` / `legacy_delegates.toml` — WASM migration manifests
 

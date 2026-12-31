@@ -2,6 +2,7 @@ mod add_site_dialog;
 mod editor;
 pub(crate) mod export_key;
 mod markdown_render;
+mod move_site;
 mod page_view;
 mod pages_sidebar;
 mod sites_sidebar;
@@ -54,6 +55,7 @@ pub fn App() -> Element {
     rsx! {
         document::Link { rel: "icon", href: asset!("/assets/favicon.svg") }
         export_key::ExportKeyModal {}
+        move_site::MoveDialog {}
         div { class: "relative flex h-screen bg-bg text-text overflow-hidden",
             // Backdrop dims the content behind the open drawer (mobile only).
             if mobile_nav_open {
@@ -72,6 +74,7 @@ pub fn App() -> Element {
             // Main column: mobile header + content.
             div { class: "flex flex-1 flex-col min-w-0",
                 MobileHeader {}
+                move_site::Notices {}
                 if show_add_site {
                     main { class: "flex-1 overflow-y-auto bg-panel",
                         add_site_dialog::AddSiteDialog {}

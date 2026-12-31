@@ -8,7 +8,11 @@ pub(crate) mod delegate_migration;
 #[cfg(test)]
 mod delegate_migration_differential;
 #[allow(dead_code)]
+pub(crate) mod moving;
+#[allow(dead_code)]
 mod operations;
+#[allow(dead_code)]
+pub(crate) mod second_format;
 
 pub use connection::{connect_to_freenet, ConnectionStatus, CONNECTION_STATUS};
-pub use operations::{get_site, put_site};
+pub use operations::get_site;

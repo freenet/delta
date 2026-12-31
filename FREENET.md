@@ -6,10 +6,17 @@ This file enumerates the Freenet contracts and delegates published from this rep
 
 ### site-contract
 - **Purpose:** Holds a single Delta site — its pages, metadata, and the owner authorisation that makes the state self-validating.
-- **Source:** [`contracts/site-contract/`](contracts/site-contract/)
-- **Shared types crate:** `delta-core` ([`common/`](common/)) — the state types live here, independent of the WASM target.
+- **Source:** [`v1/contracts/site-contract/`](v1/contracts/site-contract/)
+- **Shared types crate:** `delta-core` ([`v1/common/`](v1/common/)) — the state types live here, independent of the WASM target.
 - **Deployed key:** none fixed. Every site is its own instance, keyed from that site's owner key, so there are as many keys as there are sites.
 - **Migration:** re-keys on any WASM change; [`legacy_contracts.toml`](legacy_contracts.toml) records every prior generation so a client can recover a site dormant across an upgrade.
+
+### site-contract-v2
+- **Purpose:** Holds a single Delta site in the second format, with a longer address and a post-quantum signature next to the Ed25519 one. Delta creates new sites in this format, and owners can move old ones to it.
+- **Source:** [`v2/`](v2/)
+- **Shared types crate:** `delta-site-v2` ([`v2/site/`](v2/site/))
+- **Deployed key:** none fixed. Every site is its own instance, and its params are the site's 24-byte address.
+- **Moved sites:** page 0 of a moved first-format site names the new address. Follow it only if `move_confirmed` agrees.
 
 ### web-container-contract
 - **Purpose:** Serves the compiled Delta UI as a Freenet contract asset — this is what a browser loads when it opens Delta.
@@ -30,7 +37,7 @@ This file enumerates the Freenet contracts and delegates published from this rep
 
 ## Stable identity: resolve a pointer, do not pin a key
 
-Delta publishes **pointer records** for the two artifacts that re-key. A pointer record is a contract at a **fixed address** whose state names the artifact's *current* code hash, signed by Delta's author key. You GET the pointer, read the code hash, and derive the key you actually wanted from that hash **plus your own params**. The address never changes, so your build-time constant never goes stale.
+Delta publishes **pointer records** for the artifacts that can re-key. A pointer record is a contract at a **fixed address** whose state names the artifact's *current* code hash, signed by Delta's author key. You GET the pointer, read the code hash, and derive the key you actually wanted from that hash **plus your own params**. The address never changes, so your build-time constant never goes stale.
 
 This implements the convention in [freenet-core#5194](https://github.com/freenet/freenet-core/issues/5194).
 
@@ -45,16 +52,17 @@ Pin **this 32-byte value** as a constant in your build. It is the entire trust a
 Two things we would rather you learned here than discovered later:
 
 - **Delta does not keep this key offline.** It is the same key used on every UI publish. Delta has no separate author identity — its data model is per-*site* owner keys, so this is the only publisher identity it has.
-- **Rotating it would move everything at once** — the web container's address and both pointer addresses. That would strand anyone who baked in the author vk, so it is a coordinated flag day, not routine key hygiene.
+- **Rotating it would move everything at once**: the web container's address and every pointer address. That would strand anyone who baked in the author vk, so it is a coordinated flag day, not routine key hygiene.
 
 ### The pointers
 
 | `app_id` | Points at | Pointer key (fixed, GET this) |
 |---|---|---|
-| `delta.site-contract` | [`contracts/site-contract/`](contracts/site-contract/) | `6a8ZBaFft9wVFd1mAWVRRZepXXrnQNzRCD5tqM71hBm5` |
+| `delta.site-contract` | [`v1/contracts/site-contract/`](v1/contracts/site-contract/) | `6a8ZBaFft9wVFd1mAWVRRZepXXrnQNzRCD5tqM71hBm5` |
+| `delta.site-contract-v2` | [`v2/`](v2/) | `Aty3itvwwkT9eFW2eDrUFdCqSaRXuxRmRonnyr8DaJid` |
 | `delta.site-delegate` | [`delegates/site-delegate/`](delegates/site-delegate/) | `ES2hnErmSh9Aip4862ZDKQCNvMeryfhj6b7FfpP5qmyZ` |
 
-Both addresses are derivable offline from the pointer contract's frozen code hash `8wnAPaSRY1oYZCz723fdwK6BgzL6q8ozP3buVovXnt6v` and `(author_vk ‖ app_id)` — you do not have to trust the table.
+The addresses are derivable offline from the pointer contract's frozen code hash `8wnAPaSRY1oYZCz723fdwK6BgzL6q8ozP3buVovXnt6v` and `(author_vk ‖ app_id)`, so you do not have to trust the table.
 
 Current records are in [`pointer-records.toml`](pointer-records.toml), which CI checks on every PR (`scripts/check-pointer-freshness.sh`): if a pointed-at WASM changes and no new record is signed, the build fails. That gate is the reason resolving is safer than pinning.
 

@@ -37,6 +37,7 @@ REPO_ROOT="${CHECK_MIGRATION_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DELEGATE_WASM_REL="ui/public/contracts/site_delegate.wasm"
 CONTRACT_WASM_REL="ui/public/contracts/site_contract.wasm"
+CONTRACT_V2_WASM_REL="ui/public/contracts/site_contract_v2.wasm"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -262,6 +263,27 @@ require_committed_matches_source() {
     echo "Committed $label WASM matches source (hash: ${committed:0:16}...)."
 }
 
+# The second site format has no code that carries sites from one build of its
+# contract to the next, so a second build must not ship.
+require_single_generation() {
+    local label="$1" wasm_rel="$2" current others
+    current=$(hash_file "$REPO_ROOT/$wasm_rel")
+    others=$(generations_of "$wasm_rel" | cut -d' ' -f1 | grep -v "^$current\$" || true)
+    if [ -n "$others" ]; then
+        echo ""
+        echo "ERROR: $label WASM differs from one that was already committed:"
+        echo "  current: $current"
+        while read -r hash; do echo "  earlier: $hash"; done <<< "$others"
+        echo ""
+        echo "The address of every site of this format depends on these bytes, and the UI"
+        echo "cannot yet move such a site to another build of the contract. Restore the"
+        echo "earlier WASM, or add a migration like the one for $CONTRACT_WASM_REL and"
+        echo "check it here with require_generations_recorded."
+        exit 1
+    fi
+    echo "$label: no earlier build to migrate from."
+}
+
 main() {
     command -v b3sum >/dev/null 2>&1 || die "b3sum not found. Install with: cargo install b3sum"
     command -v git >/dev/null 2>&1 || die "git not found"
@@ -280,6 +302,13 @@ main() {
         './scripts/add-contract-migration.sh C_N "<description>"'
     require_generations_recorded "contract" "$CONTRACT_WASM_REL" "legacy_contracts.toml" \
         './scripts/add-contract-migration.sh C_N "<description>"'
+
+    echo ""
+    echo "=== Contract, second format ==="
+    require_committed_matches_source "second contract" "$CONTRACT_V2_WASM_REL" \
+        "site-contract-v2" "site_contract_v2.wasm" \
+        "(no script: see require_single_generation in scripts/check-migration.sh)"
+    require_single_generation "second contract" "$CONTRACT_V2_WASM_REL"
 
     echo ""
     echo "Safe to publish."

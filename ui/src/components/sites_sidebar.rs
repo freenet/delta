@@ -11,11 +11,11 @@ pub fn SitesSidebar() -> Element {
 
     let mut owned: Vec<_> = sites
         .iter()
-        .filter(|(_, s)| s.role == SiteRole::Owner)
+        .filter(|(_, s)| s.role == SiteRole::Owner && s.moved_to.is_none())
         .collect();
     let mut visited: Vec<_> = sites
         .iter()
-        .filter(|(_, s)| s.role == SiteRole::Visitor)
+        .filter(|(_, s)| s.role == SiteRole::Visitor && s.moved_to.is_none())
         .collect();
     owned.sort_by_key(|(_, s)| s.name.to_lowercase());
     visited.sort_by_key(|(_, s)| s.name.to_lowercase());
