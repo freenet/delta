@@ -6,6 +6,17 @@
 
 A site is identified by a 10-character **prefix** derived from the owner's Ed25519 public key: `base58(pubkey)[..10]`. This prefix IS the contract parameters. The full contract key is `BLAKE3(BLAKE3(site_contract.wasm) || CBOR({prefix}))`. Anyone who knows the prefix can compute the contract key because the WASM is public.
 
+### Second site format (`v2/`, not in use yet)
+
+`v2/` holds the format that will replace the one above: 24-byte hashed addresses (33 characters in a link), Ed25519 plus ML-DSA-65 on every record, and the move from an old site to its new address. Neither the UI nor the delegate uses it yet, and nothing is published. **Ask Ian before publishing it.**
+
+- It is a separate workspace with its own `Cargo.lock`, because adding its dependencies to the main lock file changes `site_contract.wasm`. Do not add it to the main workspace.
+- Test it with `cargo test --manifest-path v2/Cargo.toml --workspace --features delta-site-v2/client`; `cargo test` in the root does not reach it.
+- The strings and constants that go into a hash, and the `freenet-crypto` version, decide addresses and signatures. Once a site uses this format they cannot change. `addresses_are_fixed` and `signed_bytes_and_encodings_are_fixed` pin them.
+- Page 0 of an old site is reserved for the pointer to its new address. Never give that number to a real page.
+- Number new pages with `SiteState::next_page_id` and change the config with `SiteState::next_config`. In a site that moved, they keep what is written at the new address separate from late changes at the old one.
+- The WASM is not committed. When the UI starts to use it, commit it and add it to `check-migration.sh` in the same change.
+
 ### CRITICAL: All State Fields Must Be Authenticated
 
 **Every field in the contract state MUST be covered by a cryptographic signature.** Freenet contracts run on untrusted peers who can modify state. The contract validates signatures, but only for fields included in the signing bytes. An unsigned field is world-writable.

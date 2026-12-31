@@ -1,0 +1,30 @@
+[package]
+name = "delta-site-v2"
+version = "0.1.0"
+edition = "2021"
+authors = ["Freenet Project"]
+description = "Delta's second site format: hashed addresses and hybrid post-quantum signatures"
+license = "LGPL-3.0"
+
+[dependencies]
+blake3.workspace = true
+bs58.workspace = true
+delta-core = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+freenet-crypto.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+ciborium.workspace = true
+proptest = "1"
+
+[features]
+# Creating, signing and moving sites. The contract only verifies, so it leaves
+# this off.
+client = ["dep:delta-core", "dep:ed25519-dalek", "dep:zeroize", "freenet-crypto/slh-dsa"]
+
+[[test]]
+name = "site_v2"
+required-features = ["client"]

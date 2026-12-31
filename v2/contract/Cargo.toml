@@ -1,0 +1,21 @@
+[package]
+name = "site-contract-v2"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ciborium.workspace = true
+delta-site-v2.workspace = true
+freenet-stdlib.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+delta-site-v2 = { workspace = true, features = ["client"] }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["freenet-main-contract"]
+contract = ["freenet-stdlib/contract"]
+freenet-main-contract = []

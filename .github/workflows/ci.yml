@@ -53,6 +53,14 @@ jobs:
       - name: Check contract builds (WASM)
         run: ./scripts/build-wasm.sh -p site-contract -p site-delegate
 
+      # v2/ is a workspace of its own, so the steps above do not reach it.
+      - name: Second site format (v2/)
+        run: |
+          cargo fmt --manifest-path v2/Cargo.toml --all --check
+          cargo clippy --manifest-path v2/Cargo.toml --locked --workspace --all-targets --features delta-site-v2/client -- -D warnings
+          cargo test --manifest-path v2/Cargo.toml --locked --workspace --features delta-site-v2/client
+          ./scripts/build-wasm.sh --manifest-path v2/Cargo.toml --locked -p site-contract-v2
+
       - name: Check UI builds (WASM)
         run: cargo check -p delta-ui --target wasm32-unknown-unknown
 
