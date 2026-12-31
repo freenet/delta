@@ -6,16 +6,31 @@
 
 A site is identified by a 10-character **prefix** derived from the owner's Ed25519 public key: `base58(pubkey)[..10]`. This prefix IS the contract parameters. The full contract key is `BLAKE3(BLAKE3(site_contract.wasm) || CBOR({prefix}))`. Anyone who knows the prefix can compute the contract key because the WASM is public.
 
-### Second site format (`v2/`, not in use yet)
+### Two site formats
 
-`v2/` holds the format that will replace the one above: 24-byte hashed addresses (33 characters in a link), Ed25519 plus ML-DSA-65 on every record, and the move from an old site to its new address. Neither the UI nor the delegate uses it yet, and nothing is published. **Ask Ian before publishing it.**
+The section above describes the first format (`v1/`). New sites use the second (`v2/`): the address is a 24-byte hash (about 33 characters in a link), and every record is signed with Ed25519 plus ML-DSA-65. Owners can move an old site to a new address. **Ask Ian before publishing a UI, delegate or contract that changes this.**
 
-- It is a separate workspace with its own `Cargo.lock`, because adding its dependencies to the main lock file changes `site_contract.wasm`. Do not add it to the main workspace.
-- Test it with `cargo test --manifest-path v2/Cargo.toml --workspace --features delta-site-v2/client`; `cargo test` in the root does not reach it.
-- The strings and constants that go into a hash, and the `freenet-crypto` version, decide addresses and signatures. Once a site uses this format they cannot change. `addresses_are_fixed` and `signed_bytes_and_encodings_are_fixed` pin them.
-- Page 0 of an old site is reserved for the pointer to its new address. Never give that number to a real page.
-- Number new pages with `SiteState::next_page_id` and change the config with `SiteState::next_config`. In a site that moved, they keep what is written at the new address separate from late changes at the old one.
-- The WASM is not committed. When the UI starts to use it, commit it and add it to `check-migration.sh` in the same change.
+- The strings and constants that go into a hash, and the `freenet-crypto` version, decide addresses and signatures. They cannot change once a site uses the format. `addresses_are_fixed` and `signed_bytes_and_encodings_are_fixed` pin them.
+- `site_contract_v2.wasm` has no migration table yet, so `check-migration.sh` refuses any change to the committed file once it is on `main`. Changing it means building that migration first.
+- A second-format site is in `SITES` like any other. `KnownSite::second` holds the truth (`Second`: signed state, unsigned edits, decisions about a move), and the delegate backs it up. `KnownSite::state` is then only an unsigned view for the components. Change such a site through `second_format::change` or `submit`, never by writing only `state`.
+- The owner's key is the same kind of 32-byte secret in both formats. The second format derives its keys from it with `seed_from_v1`, so every device that has the old key makes the same new site.
+- Number new pages with `next_page_id` and change the config with `next_config`. In a site that moved, they keep what is written at the new address separate from late changes at the old one.
+
+**Moving a site** (`ui/src/freenet_api/moving.rs`):
+
+- The order is: sign and store the new site, wait until the network has it, then sign page 0 of the old site, which points to the new address. Page 0 is reserved for that. Never give the number to a real page. The dialog says that the move is done once the pointer is signed and sent. If it gets lost, a later load sends it again.
+- A visitor's Delta follows a pointer only if the new site names the old owner's key (`move_confirmed`). It then remembers the new address for good and only warns about a different pointer.
+- An owner's Delta follows only to the address that the owner's own key gives, and such a move is settled once the new site is theirs too. Until then every check of the old site tries again, because the key or the role can arrive after the site.
+- A move starts from the owner's own copy of the site and shows it before anything is published. Pages that the move leaves out are the owner's choice, one by one.
+- The known-sites record of a moved site holds `moved:<new address>` in `contract_key_b58`, because the record type is frozen.
+
+### Workspaces
+
+`v1/` (first contract and `delta-core`), `v2/` (second contract and its types), the root (the delegate) and `ui/` are separate Cargo workspaces, each with its own `Cargo.lock`. A dependency added to one could otherwise change another's WASM, and with it an address. Do not merge them.
+
+Everything that a contract or the delegate depends on by path must be inside the root of its workspace. Cargo hashes the absolute path of anything outside, and the WASM then differs from one checkout to the next. That is why the delegate's workspace is the root of the repo.
+
+`cargo test` in the root reaches only the delegate, so use `./scripts/check-code.sh`, which runs formatting, clippy and tests in all four, as CI does.
 
 ### CRITICAL: All State Fields Must Be Authenticated
 
@@ -48,13 +63,17 @@ Autocomplete inserts `[[id]]` format.
 
 ### Delegate Storage
 
-- **Signing keys**: `delta:signing_key:{prefix}` - per-site Ed25519 private keys (legacy: `delta:signing_key`)
+- **Signing keys**: `delta:signing_key:{prefix}` - the 32-byte secret of each site, of either format (legacy: `delta:signing_key`)
 - **Known sites**: `delta:known_sites` - list of sites with prefix, name, role, contract key
-- **Site state backups**: `delta:site_state:{prefix}` - full state backup for network resilience
+- **Site state backups**: `delta:site_state:{prefix}` - full state backup for network resilience (for the second format, a serialized `Second`, which is merged with the stored copy before each write, like the site list)
+
+The messages in `delta_core::DelegateRequest` are frozen, because old delegates must understand them. The second format's messages are a separate type, `SiteRequest` in `delegates/protocol`, and they carry a request id.
+
+Ask the delegate nothing until the node has answered its registration (`delegate_registered`). A request sent right behind the registration can overtake it and fail, and the page then shows no sites.
 
 ### Known-Sites Tombstone Convention
 
-`delta:known_sites` doubles as the tombstone store for removed sites: a record with `name == TOMBSTONE_NAME_SENTINEL` (`"\0__delta_removed__"`, `common/src/state.rs`) blocks legacy delegates from resurrecting deleted sites after refresh.
+`delta:known_sites` doubles as the tombstone store for removed sites: a record with `name == TOMBSTONE_NAME_SENTINEL` (`"\0__delta_removed__"`, `v1/common/src/state.rs`) blocks legacy delegates from resurrecting deleted sites after refresh.
 
 **Every consumer of `KnownSites` responses MUST filter tombstones via `KnownSiteRecord::is_tombstone()`**, or a sentinel leaks into the UI as a ghost site. `restore_known_sites` has a `debug_assert!` for debug builds. Tombstones are cleared by `clear_tombstone(prefix)`, called by any path that adds a site (`create_new_site`, `import_site_key`, `visit_site`) — otherwise a re-added prefix is silently filtered out again.
 
@@ -83,7 +102,7 @@ Bumping `channel` in `rust-toolchain.toml` is a **data-migration gesture**: pred
 
 ## Contract Upgrade / State Migration
 
-When `site_contract.wasm` changes (code, dependency, or `common/` changes), ALL site contract keys change. Migration is **permissionless** since all state is owner-signed: any node can GET from the old key and PUT to the new key, and the new contract validates and accepts it.
+When `site_contract.wasm` changes (code, dependency, or `v1/common/` changes), ALL site contract keys change. Migration is **permissionless** since all state is owner-signed: any node can GET from the old key and PUT to the new key, and the new contract validates and accepts it.
 
 **How Delta handles it automatically:** the delegate stores each site's contract key (`KnownSiteRecord.contract_key_b58`); on startup the UI recomputes the key from the prefix and the embedded WASM; a mismatch triggers GET-old/PUT-new and updates the stored key.
 
@@ -91,7 +110,7 @@ When `site_contract.wasm` changes (code, dependency, or `common/` changes), ALL 
 
 The sweep runs on `freenet-migrate`'s `ProbeDriver` with `SelectionPolicy::FoldAll` (`operations.rs:939-949`, adopted delta#36): it bounds the sweep to one decision and one forward PUT once every candidate resolves (`finalize_migration_sweep`), rather than re-PUTting on every legacy response. `FoldAllAck` (`i_understand_fold_all_resurrects_without_tombstones`) is a deliberate, loud acknowledgement, not a formality: folding every generation can RESURRECT a page deleted before tombstones existed (generation C1). That residual is open as delta#38 - do not read the policy as unqualified.
 
-**Recording contract WASM hashes is part of the release process.** Any commit that changes `site_contract.wasm` — including an incidental rebuild from touching `common/` — must first run `./scripts/add-contract-migration.sh`. `scripts/check-migration.sh` enforces this by walking git history of the WASM file and refusing to publish unless every committed generation other than the current one is recorded (delegate gated identically against `legacy_delegates.toml`).
+**Recording contract WASM hashes is part of the release process.** Any commit that changes `site_contract.wasm` — including an incidental rebuild from touching `v1/common/` — must first run `./scripts/add-contract-migration.sh`. `scripts/check-migration.sh` enforces this by walking git history of the WASM file and refusing to publish unless every committed generation other than the current one is recorded (delegate gated identically against `legacy_delegates.toml`).
 
 ### Delegate WASM Migration
 
@@ -112,7 +131,7 @@ Running both is deliberate staged rollout, not an oversight; retiring the hand-r
 
 ```bash
 # 1. Record old delegate + contract WASM hashes (BEFORE any code change).
-#    Changes to `common/` touch BOTH WASMs.
+#    Changes to `v1/common/` touch BOTH WASMs.
 ./scripts/add-migration.sh V2 "Before adding deleted_pages field"
 ./scripts/add-contract-migration.sh C3 "Before adding deleted_pages field"
 
@@ -131,7 +150,7 @@ cargo make publish-delta
 
 # 5. Commit everything, including the bumped version counter.
 git add legacy_delegates.toml legacy_contracts.toml pointer-records.toml \
-    ui/public/contracts/ common/ contracts/ published-contract/contract-version.txt
+    ui/public/contracts/ v1/ delegates/ published-contract/contract-version.txt
 git commit -m "fix: description with delegate migration"
 git push
 # published-contract/contract-version.txt is NOT updated by the migration
@@ -152,6 +171,8 @@ Steps 4 and 5 may run in either order (publish then commit, or commit/merge then
 - the committed WASM is byte-identical to a from-source rebuild;
 - **every** committed generation other than the one shipping now has its hash in the matching `legacy_*.toml`; and
 - conversely every recorded hash is visible in that WASM's git history (catches a renamed/relocated WASM path re-baselining the gate to one generation).
+
+The second contract has no migration table, so for it the gate refuses any second generation.
 
 It also refuses whenever it cannot answer the question (shallow clone, untracked WASM, unborn HEAD, orphan branch, non-git checkout) rather than reading silence as safety — this is why CI sets `fetch-depth: 0`.
 

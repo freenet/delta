@@ -1,0 +1,12 @@
+[package]
+name = "delta-delegate-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "What the Delta UI and the site delegate say to each other about second-format sites"
+license = "LGPL-3.0"
+
+[dependencies]
+delta-site-v2.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+zeroize.workspace = true

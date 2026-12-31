@@ -660,7 +660,7 @@ mod tests {
     }
 
     /// Inputs the unpatched `markdown` crate panics on (see
-    /// `[patch.crates-io]` in the root Cargo.toml): the regression inputs of
+    /// `[patch.crates-io]` in Cargo.toml): the regression inputs of
     /// River's `malformed_markdown_renders_without_panicking`. Each goes
     /// through both of the crate's code paths this module uses: HTML
     /// rendering, and the syntax tree built for the exact reference count.
@@ -1452,7 +1452,7 @@ mod tests {
     /// output, so this pin is what keeps it.
     #[test]
     fn patched_markdown_build_is_pinned() {
-        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"))
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
             .expect("read Cargo.lock");
         let rev = "c0646ed72010008a3ea92bf52be43082a09bdd12";
         let source = format!("git+https://github.com/freenet/markdown-rs?rev={rev}#{rev}");

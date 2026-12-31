@@ -38,6 +38,7 @@ FAIL=0
 
 DELEGATE_REL="ui/public/contracts/site_delegate.wasm"
 CONTRACT_REL="ui/public/contracts/site_contract.wasm"
+CONTRACT_V2_REL="ui/public/contracts/site_contract_v2.wasm"
 DELEGATE_TOML="legacy_delegates.toml"
 CONTRACT_TOML="legacy_contracts.toml"
 
@@ -136,12 +137,13 @@ assert "sourcing the gate still defines its functions without running checks" $?
 # Run the REAL script, via main(), against a synthetic repo. build-wasm.sh is
 # stubbed so no cargo build is needed.
 
-make_e2e_repo() { # echoes repo path; both WASMs contain "v1"
+make_e2e_repo() { # echoes repo path; every WASM contains "v1"
     local dir
     dir=$(mktemp -d)
     mkdir -p "$dir/ui/public/contracts" "$dir/scripts"
     printf 'v1' > "$dir/$DELEGATE_REL"
     printf 'v1' > "$dir/$CONTRACT_REL"
+    printf 'v1' > "$dir/$CONTRACT_V2_REL"
     printf '# delegate table\n' > "$dir/$DELEGATE_TOML"
     printf '# contract table\n' > "$dir/$CONTRACT_TOML"
     cat > "$dir/scripts/build-wasm.sh" <<'STUB'
@@ -158,6 +160,7 @@ while [ $# -gt 0 ]; do
             case "$2" in
                 site-delegate) name=site_delegate ;;
                 site-contract) name=site_contract ;;
+                site-contract-v2) name=site_contract_v2 ;;
                 *) shift 2; continue ;;
             esac
             cp "$root/ui/public/contracts/$name.wasm" \
@@ -212,6 +215,17 @@ rm -rf "$repo"
 repo=$(make_e2e_repo)
 touch "$repo/.drift-site_contract"
 check "e2e: committed contract WASM stale vs source: REFUSE" 1 "$(run_e2e "$repo")"
+rm -rf "$repo"
+
+repo=$(make_e2e_repo)
+touch "$repo/.drift-site_contract_v2"
+check "e2e: committed second contract WASM stale vs source: REFUSE" 1 "$(run_e2e "$repo")"
+rm -rf "$repo"
+
+# There is no migration for the second format, so any other build is refused.
+repo=$(make_e2e_repo)
+printf 'v2' > "$repo/$CONTRACT_V2_REL"
+check "e2e: second contract changed: REFUSE" 1 "$(run_e2e "$repo")"
 rm -rf "$repo"
 
 # ------------------------------------------------------------------ UNIT ----

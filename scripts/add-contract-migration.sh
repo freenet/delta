@@ -136,7 +136,7 @@ record_entry
 
 echo ""
 echo "Next steps:"
-echo "  1. Make your code changes (common/, contracts/, etc)"
+echo "  1. Make your code changes (in v1/)"
 echo "  2. ./scripts/sync-wasm.sh          # rebuild and copy new WASMs"
-echo "  3. cargo test -p delta-ui          # verify build + tests"
+echo "  3. cargo test --manifest-path ui/Cargo.toml  # verify build + tests"
 echo "  4. git add ui/public/contracts/ && git commit"

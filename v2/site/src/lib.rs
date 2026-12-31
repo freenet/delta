@@ -26,7 +26,8 @@ mod state;
 
 #[cfg(feature = "client")]
 pub use moving::{
-    continue_site, move_confirmed, moved_to, pointer_page, ContinuedSite, POINTER_PAGE_ID,
+    continue_site, move_confirmed, moved_to, plan_move, pointer_page, pointer_text, ContinuedSite,
+    MovePlan, UnsignedPage, POINTER_PAGE_ID,
 };
 #[cfg(feature = "client")]
 pub use owner::{seed_from_v1, SiteSigner};

@@ -568,7 +568,7 @@ impl<C: DeltaDelegateChannel> PredecessorSecretsIo for DeltaPredecessorIo<'_, C>
                     DelegateResponse::SigningKey(bytes) => {
                         // Bytes that are not an Ed25519 seed are a corrupt
                         // stored value: an answer, but nothing to import.
-                        if let Some(derived) = signing_key_prefix(&bytes) {
+                        if let Some(derived) = signing_key_site(&bytes, prefix) {
                             let slot = per_prefix_signing_key(&derived).into_bytes();
                             // Distinct probes can surface the same key (the
                             // fallback serves it for every keyless prefix);
@@ -659,6 +659,19 @@ pub fn signing_key_prefix(key_bytes: &[u8]) -> Option<String> {
     let arr: [u8; 32] = key_bytes.try_into().ok()?;
     let sk = ed25519_dalek::SigningKey::from_bytes(&arr);
     Some(delta_core::pubkey_to_prefix(&sk.verifying_key()))
+}
+
+/// The site that `key_bytes` belongs to, when they may be the key of the one at
+/// `address`. A second-format site has the same kind of key as a first-format
+/// one, so the bytes alone name two sites. This asks which of them was meant.
+pub fn signing_key_site(key_bytes: &[u8], address: &str) -> Option<String> {
+    if let Some(site) = super::second_format::address(address) {
+        let secret = key_bytes.try_into().ok()?;
+        if super::second_format::site_of_secret(secret) == Ok(site) {
+            return Some(address.to_string());
+        }
+    }
+    signing_key_prefix(key_bytes)
 }
 
 /// The delegate's state-backup slot name for `prefix`.
@@ -910,7 +923,7 @@ impl<'a, C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'a, 
             .await?;
         match reply {
             Some(DelegateResponse::SigningKey(ref bytes)) => {
-                Ok(signing_key_prefix(bytes).is_some_and(|derived| derived == prefix))
+                Ok(signing_key_site(bytes, prefix).is_some_and(|derived| derived == prefix))
             }
             // The delegate reports a missing key as an error, so this is the
             // legitimate "successor lacks it, import it" answer.
@@ -1140,7 +1153,7 @@ impl<C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'_, C, M
         // a derived prefix, so this is defence in depth against a future
         // caller trusting a request-side label again; the verdict is stable
         // across versions (the keypair IS the site identity), hence permanent.
-        match signing_key_prefix(&key_bytes) {
+        match signing_key_site(&key_bytes, &prefix) {
             Some(derived) if derived == prefix => {}
             _ => return ItemWrite::permanent(WriteError::Malformed("signing key")),
         }
@@ -2475,6 +2488,32 @@ mod tests {
                 "if the key is re-homed at all, it goes to the prefix it derives"
             );
         }
+    }
+
+    /// The next delegate upgrade must carry the keys of second-format sites,
+    /// each to its own slot. The same bytes would also fit a first-format site.
+    #[test]
+    fn the_key_of_a_second_format_site_keeps_its_slot() {
+        let secret = diff::signing_key_seed(1);
+        let new = super::super::second_format::site_of_secret(&secret).unwrap();
+        let new = new.to_string();
+        let mut predecessor = diff::DelegateFixture::modern();
+        predecessor.per_prefix_keys.insert(new.clone(), secret);
+        predecessor.known_sites = vec![diff::site(&new, "New")];
+        let fixture = diff::Fixture {
+            predecessors: vec![predecessor],
+            successor: diff::DelegateFixture::modern(),
+        };
+        let node = diff::FakeNode::new(&fixture);
+        diff::block_on(run_delegate_migration(
+            &node,
+            &mut diff::MemoryMarkers::default(),
+            diff::delegate_key(diff::successor_key_bytes()),
+            &fixture.lineage(),
+            Vec::new(),
+        ));
+        let landed = node.successor_state().per_prefix_keys;
+        assert_eq!(landed, [(new, secret)].into());
     }
 
     /// Defect 1's residual (the lead analysis called `GetKnownSites`

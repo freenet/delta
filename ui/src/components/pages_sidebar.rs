@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use crate::freenet_api::moving;
 use crate::state;
 use crate::state::SiteRole;
 
@@ -17,6 +18,7 @@ pub fn PagesSidebar() -> Element {
 
     let current_page = *state::CURRENT_PAGE.read();
     let is_owner = site.role == SiteRole::Owner;
+    let prefix_for_move = site.prefix.clone();
 
     let mut sorted_pages: Vec<_> = site.state.pages.iter().collect();
     sorted_pages.sort_by(|(id_a, a), (id_b, b)| a.order.cmp(&b.order).then(id_a.cmp(id_b)));
@@ -159,6 +161,13 @@ pub fn PagesSidebar() -> Element {
                             crate::components::export_key::request_export();
                         },
                         "Export Site Key"
+                    }
+                    if moving::can_move(&site) {
+                        button {
+                            class: "w-full px-3 py-1.5 text-[10px] text-text-muted hover:text-accent transition-colors",
+                            onclick: move |_| moving::prepare_move(prefix_for_move.clone()),
+                            "Move to a Longer Address"
+                        }
                     }
                 }
             }

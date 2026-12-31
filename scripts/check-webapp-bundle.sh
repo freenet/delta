@@ -70,6 +70,7 @@ REQUIRED=(
     styles.css
     main.css
     contracts/site_contract.wasm
+    contracts/site_contract_v2.wasm
     contracts/site_delegate.wasm
 )
 
@@ -188,7 +189,7 @@ done
 #    tarball from an earlier build -- the delta#46 shape, where a gate ran but
 #    not against the thing being published. Skipped when the tree is absent
 #    (CI, or checking an archive fetched from elsewhere).
-BUILD_DIR="$(dirname "$ARCHIVE")/../dx/delta-ui/release/web/public"
+BUILD_DIR="$(dirname "$ARCHIVE")/../../ui/target/dx/delta-ui/release/web/public"
 if [ -d "$BUILD_DIR" ]; then
     on_disk="$(find "$BUILD_DIR" -type f -printf '%P\n' | sort)"
     in_archive="$(printf '%s\n' "${ALL[@]}")"

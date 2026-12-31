@@ -1,6 +1,7 @@
 use delta_core::SiteKeyExport;
 use dioxus::prelude::*;
 
+use crate::freenet_api::second_format;
 use crate::state;
 
 /// Signal to control export modal visibility.
@@ -50,7 +51,7 @@ pub fn request_export() {
     // If the key is only in a legacy delegate, we can't extract raw bytes
     // (legacy delegates before V8 in `legacy_delegates.toml` did not support
     // per-prefix GetSigningKeyForPrefix).
-    if !crate::freenet_api::delegate::has_current_key() {
+    if site.second.is_none() && !crate::freenet_api::delegate::has_current_key() {
         *EXPORT_ERROR.write() = Some(
             "Signing key is stored in a previous delegate version and cannot be exported. \
              Create a new site to get an exportable key."
@@ -67,6 +68,11 @@ pub fn request_export() {
         name: site.name.clone(),
         owner_pubkey: site.owner_pubkey,
     });
+
+    #[cfg(target_arch = "wasm32")]
+    if site.second.is_some() {
+        expect_second_format_key(site.prefix.clone());
+    }
 
     let request = delta_core::DelegateRequest::GetSigningKeyForPrefix {
         prefix: site.prefix.clone(),
@@ -97,6 +103,39 @@ pub(crate) fn validate_signing_key_matches(
     Ok(signing_key)
 }
 
+/// Handle the key of a second-format site, if that is what is being exported.
+pub fn take_second_format_key(key_bytes: &[u8]) -> bool {
+    let Some(pending) = PENDING_EXPORT.read().clone() else {
+        return false;
+    };
+    let Some(site) = second_format::address(&pending.prefix) else {
+        return false;
+    };
+    let secret: Option<[u8; 32]> = key_bytes.try_into().ok();
+    // Other requests get keys too, so one that does not fit is not the answer.
+    let Some(secret) = secret.filter(|s| second_format::site_of_secret(s) == Ok(site)) else {
+        return false;
+    };
+    *PENDING_EXPORT.write() = None;
+    let token = second_format::export_key(&pending.prefix, &pending.name, &secret);
+    *EXPORT_TOKEN.write() = Some(token);
+    true
+}
+
+/// Give up on a second-format key that the delegate did not send.
+#[cfg(target_arch = "wasm32")]
+fn expect_second_format_key(prefix: String) {
+    second_format::spawn(async move {
+        gloo_timers::future::TimeoutFuture::new(10_000).await;
+        let waiting = PENDING_EXPORT.peek().as_ref().map(|p| p.prefix.clone());
+        if waiting == Some(prefix) {
+            *PENDING_EXPORT.write() = None;
+            *EXPORT_ERROR.write() =
+                Some("This device does not have the key of this site.".to_string());
+        }
+    });
+}
+
 /// Called by the delegate response handler when SigningKey arrives.
 pub fn handle_signing_key_response(key_bytes: Vec<u8>) {
     // Only consume the response if the export modal has an outstanding
@@ -105,6 +144,9 @@ pub fn handle_signing_key_response(key_bytes: Vec<u8>) {
     let Some(pending) = PENDING_EXPORT.read().clone() else {
         return;
     };
+    if second_format::address(&pending.prefix).is_some() {
+        return;
+    }
 
     match validate_signing_key_matches(&key_bytes, &pending.owner_pubkey) {
         Ok(_) => {

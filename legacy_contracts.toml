@@ -2,7 +2,7 @@
 #
 # Contract WASM hashes shipped by previous Delta releases. When the
 # contract WASM changes (code changes, dependency updates, or incidental
-# rebuilds caused by modifying `common/`), the contract_key of every
+# rebuilds caused by modifying `v1/common/`), the contract_key of every
 # site changes because contract_key = BLAKE3(BLAKE3(wasm) || params).
 #
 # For sites where `KnownSiteRecord.contract_key_b58` is persisted, the
@@ -17,7 +17,7 @@
 #   code_hash    = BLAKE3 hash of the raw contract WASM bytes (hex, 64 chars)
 #
 # To add a new entry:  ./scripts/add-contract-migration.sh VERSION "DESCRIPTION"
-#   Run this BEFORE modifying `common/` or the contract so that the
+#   Run this BEFORE modifying `v1/common/` or the contract so that the
 #   committed `ui/public/contracts/site_contract.wasm` is still the
 #   old release's WASM when its hash is recorded.
 #   To record a generation that is already committed (so neither the

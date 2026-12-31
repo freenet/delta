@@ -569,6 +569,8 @@ mod reseed_tests {
             state: site_state,
             owner_pubkey: owner.verifying_key().to_bytes(),
             contract_key: None,
+            second: None,
+            moved_to: None,
         }
     }
 

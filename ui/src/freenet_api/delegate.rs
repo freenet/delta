@@ -7,6 +7,8 @@
 #[allow(unused_imports)]
 use ciborium::{de::from_reader, ser::into_writer};
 use delta_core::{DelegateResponse, PageId};
+use delta_delegate_protocol::{SiteReply, SiteRequest};
+use delta_site_v2::{PageBody, UnsignedPage};
 use dioxus::prelude::*;
 #[allow(unused_imports)]
 use freenet_stdlib::client_api::ClientRequest;
@@ -309,34 +311,40 @@ pub fn register_delegate() {
             if let Some(web_api) = api.as_mut() {
                 match web_api.send(request).await {
                     Ok(_) => {
-                        log("Delta: delegate registered");
-                        drop(api);
-                        // Load persisted data. Legacy migration is deferred
-                        // until the current delegate's KnownSites response
-                        // arrives (see the KnownSites arm of
-                        // handle_delegate_response) — otherwise a legacy
-                        // response could race ahead and resurrect sites the
-                        // user removed.
-                        //
-                        // #52 proposed dispatching the sweep here instead, to
-                        // take it off the critical path. Measured on a live
-                        // node, it does not pay: the gap between this point and
-                        // the current delegate's reply is 188-355 ms (cold
-                        // wasmtime compilation of the freshly re-keyed
-                        // delegate), the node answers delegate ops serially so
-                        // early-dispatched legacy probes queue behind that same
-                        // compile anyway, and the ordering rule means their
-                        // results cannot be APPLIED any earlier regardless. The
-                        // measured saving was ~50 ms, against a buffering
-                        // mechanism in the one code path where a mistake
-                        // silently destroys user data. Not worth it.
-                        request_public_key();
-                        load_known_sites();
+                        // `delegate_registered` goes on when the node answers.
+                        log("Delta: delegate registration sent");
                     }
                     Err(e) => log(&format!("Delta: delegate registration failed: {e:?}")),
                 }
             }
         });
+    }
+}
+
+/// The node has registered the current delegate, so it can be asked things.
+///
+/// The node works on requests side by side. A request sent right behind the
+/// registration can overtake it and fail with "missing delegate", and then
+/// this page load would show no sites. That is most likely on the first visit
+/// after a new delegate is published, the visit that brings the owner's keys
+/// over from the old one.
+fn delegate_registered() {
+    log("Delta: delegate registered");
+    // The legacy sweep waits longer still, for the current delegate's list (see
+    // the KnownSites arm of `handle_delegate_response`): an old delegate that
+    // answered first could bring back sites the user removed. Sending the sweep
+    // from here was measured for #52 and saves only about 50 ms.
+    request_public_key();
+    load_known_sites();
+    super::second_format::resume();
+}
+
+/// A site in the list turned out to be this user's.
+fn became_owner(prefix: &str) {
+    if super::second_format::address(prefix).is_some() {
+        super::second_format::start_flush(prefix);
+    } else {
+        super::moving::check_old_site(prefix);
     }
 }
 
@@ -533,7 +541,7 @@ fn store_known_sites() {
             prefix: s.prefix.clone(),
             name: s.name.clone(),
             is_owner: s.role == state::SiteRole::Owner,
-            contract_key_b58: s.contract_key.map(|ck| ck.encoded_contract_id()),
+            contract_key_b58: super::second_format::record_key(s),
         })
         .collect();
     let live_prefixes: std::collections::HashSet<String> = sites.keys().cloned().collect();
@@ -569,6 +577,18 @@ pub fn request_sign_page(
     updated_at: u64,
     order: u32,
 ) {
+    if super::second_format::address(site_prefix).is_some() {
+        let page = UnsignedPage {
+            id: page_id,
+            stamp: updated_at,
+            body: PageBody::Live {
+                title,
+                content,
+                order,
+            },
+        };
+        return super::second_format::submit(site_prefix, vec![page]);
+    }
     // Register pending update so the response handler knows where to send it
     PENDING_UPDATES
         .write()
@@ -592,6 +612,14 @@ pub fn request_sign_deletion(
     page_id: PageId,
     deleted_at: u64,
 ) {
+    if super::second_format::address(site_prefix).is_some() {
+        let page = UnsignedPage {
+            id: page_id,
+            stamp: deleted_at,
+            body: PageBody::Deleted,
+        };
+        return super::second_format::submit(site_prefix, vec![page]);
+    }
     PENDING_UPDATES
         .write()
         .insert((site_prefix.to_string(), page_id), contract_key);
@@ -1044,11 +1072,21 @@ pub fn arm_discovery_fallback() {
 /// Handle a delegate response — route signed objects to the network.
 pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<OutboundDelegateMsg>) {
     let is_legacy = responding_key != current_delegate_key();
+    // Only a registration is answered without any message.
+    if values.is_empty() && !is_legacy {
+        delegate_registered();
+    }
     for msg in values {
         if let OutboundDelegateMsg::ApplicationMessage(app_msg) = msg {
             let response: DelegateResponse = match from_reader(app_msg.payload.as_slice()) {
                 Ok(r) => r,
                 Err(e) => {
+                    if let Ok(reply) = from_reader::<SiteReply, _>(app_msg.payload.as_slice()) {
+                        if !is_legacy {
+                            super::second_format::transport::answered(reply);
+                        }
+                        continue;
+                    }
                     log(&format!(
                         "Delta: failed to deserialize delegate response: {e}"
                     ));
@@ -1095,10 +1133,18 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                 DelegateResponse::KeyStored => {
                     log("Delta: signing key stored in delegate");
                     // CURRENT_KEY_PREFIXES is updated optimistically in store_signing_key
+                    if !is_legacy {
+                        super::moving::check_owned_sites();
+                    }
                 }
                 DelegateResponse::SigningKey(key_bytes) => {
                     log("Delta: received signing key from delegate");
                     // Store key in current delegate with its prefix (migrates from legacy)
+                    let exported =
+                        crate::components::export_key::take_second_format_key(&key_bytes);
+                    if exported {
+                        continue;
+                    }
                     if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
                         let sk = ed25519_dalek::SigningKey::from_bytes(&key_arr);
                         let prefix = delta_core::pubkey_to_prefix(&sk.verifying_key());
@@ -1147,6 +1193,7 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             site.role = state::SiteRole::Owner;
                             site.owner_pubkey = vk.to_bytes();
                         }
+                        became_owner(&prefix);
                     }
                 }
                 DelegateResponse::SignedPage { page_id, page } => {
@@ -1355,7 +1402,15 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     log(&format!(
                         "Delta: restoring site {prefix} from delegate backup"
                     ));
+                    if super::second_format::address(&prefix).is_some() {
+                        super::second_format::restored(&prefix, &state_bytes, is_legacy);
+                        continue;
+                    }
+                    if !is_legacy {
+                        backup_arrived(&prefix, Some(&state_bytes));
+                    }
                     handle_restored_site_state(&prefix, &state_bytes);
+                    super::moving::check_old_site(&prefix);
                 }
                 DelegateResponse::Error(e) => {
                     log(&format!("Delta: delegate error: {e}"));
@@ -1363,6 +1418,10 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     // merge and a pending save would never complete. Replace it.
                     if !is_legacy && e.starts_with(ERR_KNOWN_SITES_DECODE_PREFIX) {
                         store_pending_known_sites();
+                    }
+                    if let (false, Some(prefix)) = (is_legacy, e.strip_prefix(ERR_NO_BACKUP)) {
+                        backup_arrived(prefix, None);
+                        super::second_format::no_backup(prefix);
                     }
                 }
             }
@@ -1430,6 +1489,7 @@ fn handle_signed_page(page_id: PageId, page: delta_core::Page) {
         page_deletions: Vec::new(),
     };
     super::operations::update_site(&contract_key, &delta);
+    super::moving::check_old_site(&prefix);
 
     // Best-effort cleanup of the correlation map. Not load-bearing for routing
     // (which is verification-based) but keeps the map bounded — the #17
@@ -1473,7 +1533,7 @@ fn find_owner_for_signed_config(
 ) -> Option<(String, ContractKey)> {
     let sites = state::SITES.read();
     sites.iter().find_map(|(prefix, site)| {
-        if signed.verify(&site.state.owner).is_ok() {
+        if site.second.is_none() && signed.verify(&site.state.owner).is_ok() {
             site.contract_key.map(|ck| (prefix.clone(), ck))
         } else {
             None
@@ -1500,6 +1560,9 @@ fn handle_signed_deletion(deletion: delta_core::SignedPageDeletion) {
         let mut sites = state::SITES.write();
         if let Some(site) = sites.get_mut(&prefix) {
             let removed = site.state.pages.remove(&page_id);
+            // Without this, moving the site would bring the page back.
+            let kept = site.state.deleted_pages.entry(page_id);
+            kept.or_insert_with(|| deletion.clone());
             if removed.is_none() {
                 log(&format!(
                     "Delta: page {page_id} not in local state for {prefix} — nothing to remove"
@@ -1530,7 +1593,7 @@ fn find_owner_for_signed_page(
 ) -> Option<(String, ContractKey)> {
     let sites = state::SITES.read();
     sites.iter().find_map(|(prefix, site)| {
-        if page.verify(page_id, &site.state.owner).is_ok() {
+        if site.second.is_none() && page.verify(page_id, &site.state.owner).is_ok() {
             site.contract_key.map(|ck| (prefix.clone(), ck))
         } else {
             None
@@ -1546,7 +1609,7 @@ fn find_owner_for_signed_deletion(
 ) -> Option<(String, ContractKey)> {
     let sites = state::SITES.read();
     sites.iter().find_map(|(prefix, site)| {
-        if deletion.verify(&site.state.owner).is_ok() {
+        if site.second.is_none() && deletion.verify(&site.state.owner).is_ok() {
             site.contract_key.map(|ck| (prefix.clone(), ck))
         } else {
             None
@@ -1764,7 +1827,34 @@ fn send_to_delegate_key(
             }
             return;
         }
+        send_payload(payload, delegate_key, on_send_failure);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        #[cfg(test)]
+        SENT_REQUESTS.with(|sent| {
+            sent.borrow_mut()
+                .push((delegate_key.clone(), request.clone()))
+        });
+        let _ = (request, delegate_key, on_send_failure);
+    }
+}
 
+/// Send a request about a second-format site to the current delegate.
+pub fn send_site_request(request: &SiteRequest) {
+    let mut payload = Vec::new();
+    if into_writer(request, &mut payload).is_ok() {
+        send_payload(payload, current_delegate_key(), None);
+    }
+}
+
+fn send_payload(
+    payload: Vec<u8>,
+    delegate_key: DelegateKey,
+    on_send_failure: Option<Box<dyn FnOnce()>>,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
         let app_msg = ApplicationMessage::new(payload).processed(false);
 
         let client_request =
@@ -1790,12 +1880,7 @@ fn send_to_delegate_key(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        #[cfg(test)]
-        SENT_REQUESTS.with(|sent| {
-            sent.borrow_mut()
-                .push((delegate_key.clone(), request.clone()))
-        });
-        let _ = (request, delegate_key, on_send_failure);
+        let _ = (payload, delegate_key, on_send_failure);
     }
 }
 
@@ -1803,7 +1888,7 @@ fn send_to_delegate_key(
 thread_local! {
     /// What [`send_to_delegate_key`] would have sent, so native tests can play
     /// the delegate. Each test runs on its own thread.
-    static SENT_REQUESTS: std::cell::RefCell<Vec<(DelegateKey, delta_core::DelegateRequest)>> =
+    pub(super) static SENT_REQUESTS: std::cell::RefCell<Vec<(DelegateKey, delta_core::DelegateRequest)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1833,7 +1918,13 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
         // legacy delegates. Runs even if the site is already loaded (the
         // site can be restored while its key is still stranded in a legacy
         // delegate after a delegate WASM upgrade). Deduplicated per session.
-        if delta_core::is_site_owned(record.is_owner, &prefix, &OWNER_PREFIXES.read()) {
+        // The secret migration alone brings second-format keys, because only it
+        // checks which site they belong to.
+        let second_format = super::second_format::address(&prefix).is_some();
+        let moved_to = super::second_format::recorded_move(&record);
+        if !second_format
+            && delta_core::is_site_owned(record.is_owner, &prefix, &OWNER_PREFIXES.read())
+        {
             migrate_per_prefix_signing_key(&prefix);
         }
 
@@ -1847,6 +1938,15 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
             {
                 if let Some(site) = state::SITES.write().get_mut(&prefix) {
                     site.role = state::SiteRole::Owner;
+                }
+                became_owner(&prefix);
+            }
+            // Another tab may have recorded a move.
+            let known = state::SITES.read().get(&prefix).map(|s| s.moved_to.clone());
+            let moved_to = moved_to.filter(|new| !super::moving::is_refused(&prefix, new));
+            if moved_to.is_some() && known == Some(None) {
+                if let Some(site) = state::SITES.write().get_mut(&prefix) {
+                    site.moved_to = moved_to;
                 }
             }
             continue;
@@ -1862,8 +1962,13 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
 
         let new_contract_key = state::contract_key_from_prefix(&prefix);
 
-        let old_key_b58 = record.contract_key_b58.clone();
         let new_key_b58 = new_contract_key.encoded_contract_id();
+        let old_key_b58 = match moved_to {
+            // The record holds the new address instead, and the move already
+            // looked for the site at every earlier key.
+            Some(_) => Some(new_key_b58.clone()),
+            None => record.contract_key_b58.clone(),
+        };
         let stored_key_is_stale = old_key_b58.as_ref().is_some_and(|old| *old != new_key_b58);
 
         if stored_key_is_stale {
@@ -1879,11 +1984,19 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
             state: delta_core::SiteState::default(),
             owner_pubkey: [0u8; 32],
             contract_key: Some(new_contract_key),
+            second: second_format.then(Default::default),
+            moved_to,
         };
 
         state::SITES.with_mut(|sites| {
             sites.insert(prefix.clone(), site);
         });
+
+        if second_format {
+            super::operations::get_site(&new_contract_key);
+            request_site_state_backup(&prefix);
+            continue;
+        }
 
         // Enter the initial-capture window for this prefix. Incoming state
         // responses are reconciled via a tombstone-aware merge
@@ -1938,11 +2051,16 @@ fn restore_known_sites(records: Vec<delta_core::KnownSiteRecord>) {
     // Select the first site if none selected (and no pending hash handled it)
     #[cfg(target_arch = "wasm32")]
     if state::CURRENT_SITE.read().is_none() {
-        if let Some(prefix) = state::SITES.read().keys().next().cloned() {
-            wasm_bindgen_futures::spawn_local(async move {
+        wasm_bindgen_futures::spawn_local(async move {
+            // The link may have opened a site that was not in the list. Its
+            // selection runs just before this.
+            if state::CURRENT_SITE.peek().is_some() {
+                return;
+            }
+            if let Some(prefix) = state::first_listed_site() {
                 state::select_site(&prefix);
-            });
-        }
+            }
+        });
     }
 }
 
@@ -2098,11 +2216,54 @@ pub fn backup_site_state(prefix: &str, site_state: &delta_core::SiteState) {
         log("Delta: failed to serialize site state for backup");
         return;
     }
+    store_site_backup(prefix, state_bytes);
+}
+
+/// How the delegate says that it has no backup, followed by the site.
+const ERR_NO_BACKUP: &str = "no backed-up state for site ";
+
+/// Ask the current delegate for its copy of a site.
+pub fn read_site_backup(prefix: &str) {
+    send_delegate_request(&delta_core::DelegateRequest::GetSiteState {
+        prefix: prefix.to_string(),
+    });
+}
+
+/// Store a backup that is already serialized. The delegate does not read it.
+pub fn store_site_backup(prefix: &str, state_bytes: Vec<u8>) {
     let request = delta_core::DelegateRequest::StoreSiteState {
         prefix: prefix.to_string(),
         state_bytes,
     };
     send_delegate_request(&request);
+}
+
+thread_local! {
+    static AWAITED_BACKUPS: std::cell::RefCell<Vec<AwaitedBackup>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The backup, or `None` if the delegate has none.
+type AwaitedBackup = (String, futures_channel::oneshot::Sender<Option<Vec<u8>>>);
+
+fn backup_arrived(prefix: &str, state_bytes: Option<&[u8]>) {
+    AWAITED_BACKUPS.with_borrow_mut(|awaited| {
+        for (_, tx) in awaited.extract_if(.., |(p, _)| p == prefix) {
+            let _ = tx.send(state_bytes.map(<[u8]>::to_vec));
+        }
+    });
+}
+
+/// The current delegate's copy of a first-format site, if it has one.
+pub async fn fetch_site_backup(prefix: &str) -> Result<Option<delta_core::SiteState>, String> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    AWAITED_BACKUPS.with_borrow_mut(|awaited| awaited.push((prefix.to_string(), tx)));
+    read_site_backup(prefix);
+    #[cfg(test)]
+    super::second_format::tests::play_delegate();
+    let bytes = super::second_format::node::answer(rx, 10).await;
+    AWAITED_BACKUPS.with_borrow_mut(|awaited| awaited.retain(|(_, tx)| !tx.is_canceled()));
+    Ok(bytes?.and_then(|bytes| from_reader(bytes.as_slice()).ok()))
 }
 
 /// Request a site's backed-up state from the delegate.
@@ -3385,6 +3546,24 @@ mod known_sites_save_tests {
         assert_eq!(delegate.stores, 0, "loading alone must not write");
         delegate.stored.push(record(MOVED, "Moved"));
         delegate
+    }
+
+    /// The node answers a registration with no messages. Only then may the tab
+    /// ask for the list, or the request can overtake the registration and fail.
+    #[test]
+    fn the_list_is_loaded_when_the_registration_is_answered() {
+        in_tab(|| {
+            let mut delegate = FakeDelegate::holding(vec![record(IN_TAB, "In tab")]);
+            handle_delegate_response(legacy_delegate_key(0), Vec::new());
+            assert!(take_sent().is_empty());
+            handle_delegate_response(current_delegate_key(), Vec::new());
+            delegate.answer_all();
+            assert!(state::SITES.read().contains_key(IN_TAB));
+        });
+        let src = include_str!("delegate.rs");
+        let register = src.split("pub fn register_delegate()").nth(1).unwrap();
+        let register = &register[..register.find("\n}\n").unwrap()];
+        assert!(!register.contains("load_known_sites") && !register.contains("request_public_key"));
     }
 
     #[test]

@@ -100,7 +100,7 @@ fi
 echo ""
 echo "Next steps:"
 echo "  1. ./scripts/sync-wasm.sh       # rebuild and copy new WASMs"
-echo "  2. cargo check -p delta-ui      # verify build with new migration entry"
+echo "  2. cargo check --manifest-path ui/Cargo.toml  # verify build with new migration entry"
 echo "  3. git add ui/public/contracts/ && git commit"
 echo ""
 echo "The migration entry is worthless until it is COMMITTED and published:"
