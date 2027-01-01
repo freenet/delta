@@ -740,7 +740,8 @@ fn slugify_heading(text: &str) -> String {
 ///   [[Page Title|Label]] - link by title with custom display text
 ///
 /// A link to a page that does not exist is struck through (see
-/// `broken_link`). A `]]` closes the nearest `[[` before it.
+/// `broken_link`), or left as written if it has code or HTML in it. Only
+/// `[[id|Display Text]]` is a link even then. A `]]` closes the nearest `[[` before it.
 ///
 /// `literal` is the ranges of `content` that are code or HTML, in order and
 /// without overlaps. Brackets in them are ordinary text.
@@ -857,12 +858,18 @@ fn broken_link(link_content: &str) -> String {
     let name = link_content.trim();
     // Markdown could end the paragraph at a line break, leaving the `~~`
     // visible.
-    if name.is_empty() || name.contains(['\n', '\r']) {
+    if name.is_empty() || link_content.contains(['\n', '\r']) {
         return format!("[[{link_content}]]");
     }
     let mut link = String::with_capacity(name.len() + 8);
     link.push_str("[[~~");
     for c in name.chars() {
+        // A backslash would not stop a backtick from closing a code span
+        // that an earlier stray one opens.
+        if c == '`' {
+            link.push_str("&#96;");
+            continue;
+        }
         if c.is_ascii_punctuation() {
             link.push('\\');
         }
@@ -1621,6 +1628,9 @@ mod tests {
                 // Nothing to strike, or not on one line.
                 ("[[]] [[ ]]", "<p>[[]] [[ ]]</p>"),
                 ("[[a\nb]]", "<p>[[a\nb]]</p>"),
+                ("[[\n\na]]", "<p>[[</p>\n<p>a]]</p>"),
+                // Backticks in the name do not pair with one before the link.
+                ("` [[``a]]", "<p>` [[<del>``a</del>]]</p>"),
             ] {
                 assert_eq!(page_html(content), expected, "{content:?}");
             }
