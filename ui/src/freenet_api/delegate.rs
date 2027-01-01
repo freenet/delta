@@ -659,7 +659,7 @@ fn request_public_key() {
 }
 
 /// Compute the current delegate key.
-fn current_delegate_key() -> DelegateKey {
+pub(super) fn current_delegate_key() -> DelegateKey {
     let delegate_code = DelegateCode::from(SITE_DELEGATE_WASM.to_vec());
     let params = Parameters::from(Vec::<u8>::new());
     let delegate = Delegate::from((&delegate_code, &params));
@@ -714,7 +714,7 @@ fn legacy_delegate_key(generation: usize) -> DelegateKey {
 
 /// The generation index of `key` in `LEGACY_DELEGATES`, or `None` when it is
 /// not a legacy delegate (the current one, or unknown).
-fn legacy_generation_of(key: &DelegateKey) -> Option<usize> {
+pub(super) fn legacy_generation_of(key: &DelegateKey) -> Option<usize> {
     LEGACY_DELEGATES
         .iter()
         .position(|(key_bytes, code_hash_bytes)| {
@@ -1121,8 +1121,9 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
             // Double-handling is safe: the sweep's handlers are exactly the ones
             // that already run for these replies today, and all of them are
             // idempotent (tombstone-aware site merge, per-prefix key re-store,
-            // tombstone-aware state reconcile).
-            #[cfg(target_arch = "wasm32")]
+            // tombstone-aware state reconcile). They can send requests of their
+            // own, whose replies must not be taken for the migration's: see
+            // `correlation`.
             crate::freenet_api::delegate_migration::wasm_transport::offer_response(
                 &responding_key,
                 &response,
@@ -1370,7 +1371,7 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             // restore_known_sites starts, and from
                             // request_site_state_backup on every V5+ legacy.
                             for req in site_state_follow_ups(&responding_key, &legacy_prefixes) {
-                                send_to_delegate_key(&req, responding_key.clone(), None);
+                                send_to_delegate_key(&req, responding_key.clone());
                             }
                         }
                     }
@@ -1633,7 +1634,7 @@ pub fn has_current_key() -> bool {
 
 /// Send a request to the current delegate.
 fn send_delegate_request(request: &delta_core::DelegateRequest) {
-    send_to_delegate_key(request, current_delegate_key(), None);
+    send_to_delegate_key(request, current_delegate_key());
 }
 
 /// Extract the prefix from a signing-related delegate request, so
@@ -1689,18 +1690,7 @@ fn send_signing_request(request: &delta_core::DelegateRequest) {
              may fail transiently until per-prefix key migration completes",
         );
     }
-    send_to_delegate_key(request, signing_target(current_has_key), None);
-}
-
-/// Public wrapper so the `freenet-migrate` transport can address a specific
-/// delegate and abort its awaited slot immediately if the send fails or
-/// `WEB_API` is absent (so send failures never decay into `Unresponsive { error: None }`).
-pub fn send_to_delegate_key_pub(
-    request: &delta_core::DelegateRequest,
-    delegate_key: DelegateKey,
-    on_send_failure: impl FnOnce() + 'static,
-) {
-    send_to_delegate_key(request, delegate_key, Some(Box::new(on_send_failure)));
+    send_to_delegate_key(request, signing_target(current_has_key));
 }
 
 /// Carry predecessor delegates' secrets forward onto the current delegate, via
@@ -1855,21 +1845,26 @@ async fn clear_old_copies(
     }
 }
 
-fn send_to_delegate_key(
+fn send_to_delegate_key(request: &delta_core::DelegateRequest, delegate_key: DelegateKey) {
+    super::delegate_migration::wasm_transport::send(&delegate_key, request);
+}
+
+/// The sending half of `wasm_transport::send`, which every request to a delegate
+/// goes through. `on_send_failure` ends the wait for the reply at once, so that
+/// send failures never decay into `Unresponsive { error: None }`.
+pub fn send_to_delegate_key_pub(
     request: &delta_core::DelegateRequest,
     delegate_key: DelegateKey,
-    on_send_failure: Option<Box<dyn FnOnce()>>,
+    on_send_failure: impl FnOnce() + 'static,
 ) {
     #[cfg(target_arch = "wasm32")]
     {
         let mut payload = Vec::new();
         if into_writer(request, &mut payload).is_err() {
-            if let Some(on_fail) = on_send_failure {
-                on_fail();
-            }
+            on_send_failure();
             return;
         }
-        send_payload(payload, delegate_key, on_send_failure);
+        send_payload(payload, delegate_key, Some(Box::new(on_send_failure)));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1928,7 +1923,7 @@ fn send_payload(
 
 #[cfg(test)]
 thread_local! {
-    /// What [`send_to_delegate_key`] would have sent, so native tests can play
+    /// What [`send_to_delegate_key_pub`] would have sent, so native tests can play
     /// the delegate. Each test runs on its own thread.
     pub(super) static SENT_REQUESTS: std::cell::RefCell<Vec<(DelegateKey, delta_core::DelegateRequest)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -2159,6 +2154,7 @@ fn fire_legacy_migration() {
                 continue;
             }
 
+            super::delegate_migration::wasm_transport::expect(&legacy_delegate_key, &req);
             let app_msg = ApplicationMessage::new(payload).processed(false);
             let client_request =
                 ClientRequest::DelegateOp(StdlibDelegateRequest::ApplicationMessages {
@@ -2230,25 +2226,18 @@ fn migrate_per_prefix_signing_key(prefix: &str) {
     if CURRENT_KEY_PREFIXES.read().contains(&prefix.to_string()) {
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let request = per_prefix_key_migration_request(prefix);
-        // Probe the current delegate (confirmation).
-        send_delegate_request(&request);
-        // Probe every legacy delegate that understands it (V8+ recovery).
-        let mut probed = 0;
-        for legacy_delegate_key in legacy_targets(&request) {
-            send_to_delegate_key(&request, legacy_delegate_key, None);
-            probed += 1;
-        }
-        log(&format!(
-            "Delta: probing current + {probed} legacy delegate(s) for the per-site signing key of {prefix}"
-        ));
+    let request = per_prefix_key_migration_request(prefix);
+    // Probe the current delegate (confirmation).
+    send_delegate_request(&request);
+    // Probe every legacy delegate that understands it (V8+ recovery).
+    let mut probed = 0;
+    for legacy_delegate_key in legacy_targets(&request) {
+        send_to_delegate_key(&request, legacy_delegate_key);
+        probed += 1;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = per_prefix_key_migration_request(prefix);
-    }
+    log(&format!(
+        "Delta: probing current + {probed} legacy delegate(s) for the per-site signing key of {prefix}"
+    ));
 }
 
 /// Back up a site's state to the delegate for resilience against network drops.
@@ -2322,7 +2311,7 @@ pub fn request_site_state_backup(prefix: &str) {
     #[cfg(target_arch = "wasm32")]
     {
         for legacy_delegate_key in legacy_targets(&request) {
-            send_to_delegate_key(&request, legacy_delegate_key, None);
+            send_to_delegate_key(&request, legacy_delegate_key);
         }
     }
 }
@@ -2658,13 +2647,12 @@ mod tests {
 
         // Every send in this file is accounted for: the four legacy fan-outs
         // above, `send_delegate_request` and `send_signing_request` (current
-        // delegate only), `send_to_delegate_key_pub` (the freenet-migrate
-        // transport, gated by `DeltaPredecessorIo`), and the definition. A new
+        // delegate only), and the definition. A new
         // send anywhere — say to `responding_key` with another request kind —
         // must come through here and be checked against the capability table.
         assert_eq!(
             production.matches(&send).count(),
-            7,
+            6,
             "a send to a delegate was added or removed; if it can reach a legacy \
              delegate, gate it through legacy_targets / delegate_understands"
         );

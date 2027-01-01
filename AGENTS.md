@@ -123,6 +123,8 @@ When `site_delegate.wasm` changes, stored secrets (signing keys, known sites, si
 
 As soon as the walk is through with one of V1 to V12, `clear_old_copies()` (`ui/src/freenet_api/old_copies.rs`) clears the signing keys and the site list out of it, so that a key is kept in one place. They have no request to delete anything, so a key is overwritten with 32 zero bytes (`BLANK_KEY`, which every reader of a key must ignore) and the list with an empty one. **That cannot be undone, and a Delta from before V13 then finds no keys.** A key is overwritten only after the current delegate has handed out the same one (V6 and V7 cannot hand out a site's key, so there it is the key of the same site). Keys were carried from each generation to the next, but not always the sites, so the later ones are cleared of every site that an earlier one names before that name goes. The list stays if it has a site that the current list lacks. State backups stay. V13 and later are not cleared.
 
+The replies of a delegate carry no request id and are matched by their order, so **every request to a delegate goes through `wasm_transport::send()`**, or through `expect()` right before it is sent. Otherwise the reply to one that nothing awaits is taken for the answer to another, and all later answers shift by one.
+
 Every reply of V1 to V12 first goes through `old_replies::signed_part()`, which keeps only what the owner signed: of a copy of a site, the signed records without unsigned edits, and a site list without the contracts and moves that it records, which are looked up again.
 
 Running both is deliberate staged rollout, not an oversight; retiring the hand-rolled path is a follow-up once the walk is field-validated (see the `freenet-migrate-adoption` skill).

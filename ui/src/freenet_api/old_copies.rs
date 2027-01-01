@@ -9,9 +9,10 @@
 //! remembered between page loads: each looks at what is there, so one that is
 //! cut short at any point is finished by the next.
 //!
-//! The replies carry no request id, and one to another request of this page can
-//! be taken for ours. So what is cleared never depends on which request a reply
-//! belongs to, only on what it holds and on which delegate sent it.
+//! The replies carry no request id. They are matched by their order, which a
+//! lost reply can upset for a while (see `correlation`). So what is cleared
+//! never depends on which request a reply belongs to, only on what it holds and
+//! on which delegate sent it.
 
 use super::delegate_migration::{
     correlation, is_no_usable_signing_key, signing_key_site, DeltaDelegateChannel,
@@ -57,7 +58,8 @@ pub async fn clear_old_copies<C: DeltaDelegateChannel>(
     };
     let cleared = |e: &&DelegateLineageEntry| e.generation < CLEARED_GENERATIONS;
     let mut left = Vec::new();
-    for entry in earlier.iter().filter(cleared) {
+    // The newest first, as in the walk.
+    for entry in earlier.iter().rev().filter(cleared) {
         if only.is_some_and(|only| only != entry.generation) {
             continue;
         }
@@ -90,19 +92,20 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         } else {
             Vec::new()
         };
-        let mut named: BTreeSet<String> = listed.iter().map(|r| r.prefix.clone()).collect();
-        let owner = self.single_slot_owner().await?;
-        named.extend(owner.as_ref().map(pubkey_to_prefix));
         // Each later generation once took over the keys of this one, but not
         // always the sites. So its slots are cleared before anything that names
         // them is.
-        for mut later in later {
-            later.clear_slots(&named, &[]).await?;
-            self.left.append(&mut later.left);
+        let mut later = later;
+        let mut named = BTreeSet::new();
+        if let Some(owner) = self.single_slot_owner().await? {
+            named.insert(pubkey_to_prefix(&owner));
+            self.clear_later_slots(&mut later, &named).await?;
+            if self.left.is_empty() {
+                self.clear_single_slot(can, owner).await?;
+            }
         }
-        if let Some(owner) = owner {
-            self.clear_single_slot(can, owner).await?;
-        }
+        named.extend(listed.iter().map(|r| r.prefix.clone()));
+        self.clear_later_slots(&mut later, &named).await?;
         named.extend(sites.iter().cloned());
         let stored = self.list(self.current).await?;
         named.extend(stored.into_iter().map(|r| r.prefix));
@@ -110,6 +113,18 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         // Last, because it says which slots there are.
         if self.left.is_empty() && !listed.is_empty() {
             self.clear_list(&listed).await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_later_slots(
+        &mut self,
+        later: &mut [Self],
+        sites: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        for later in later {
+            later.clear_slots(sites, &[]).await?;
+            self.left.append(&mut later.left);
         }
         Ok(())
     }
@@ -166,13 +181,14 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         let Some(key) = self.site_key(&self.old, site).await? else {
             return Ok(());
         };
-        // Another site's key does not say what this slot holds.
-        if signing_key_site(&key, site).as_deref() != Some(site) {
+        // Another site's key does not say for certain what this slot holds.
+        let found = signing_key_site(&key, site).unwrap_or_default();
+        if found != site && !self.current_has_key_of(site).await? {
             self.left
                 .push(format!("got another key than that of {site}"));
             return Ok(());
         }
-        if self.current_has(site, &key).await? {
+        if self.current_has(&found, &key).await? {
             self.store_blank(Some(site)).await?;
             if self.site_key(&self.old, site).await?.is_some() {
                 self.left.push(format!("the key of {site} is still there"));
@@ -189,8 +205,7 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         listed: &[KnownSiteRecord],
     ) -> Result<(), String> {
         let had_key = |r: &KnownSiteRecord| r.prefix == site && (r.is_owner || r.is_tombstone());
-        let held = self.site_key(self.current, site).await?;
-        if held.is_some_and(|k| signing_key_site(&k, site).as_deref() == Some(site)) {
+        if self.current_has_key_of(site).await? {
             self.store_blank(Some(site)).await?;
         } else if listed.iter().any(had_key) {
             self.left.push(format!("may have a key of {site}"));
@@ -203,11 +218,11 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         // A tab with an earlier Delta may have changed it since `listed`.
         let again = self.list(&self.old).await?;
         let only_here = |old: &&KnownSiteRecord| {
-            let of = |r: &&KnownSiteRecord| r.prefix == old.prefix;
-            let what = |r: &KnownSiteRecord| (r.is_owner, r.is_tombstone());
-            let has = |r: &KnownSiteRecord| r.is_owner || r.is_tombstone() || !old.is_owner;
-            !stored.iter().find(of).is_some_and(has)
-                || listed.iter().find(of).map(what) != Some(what(old))
+            let what = |r: &KnownSiteRecord| (r.prefix.clone(), r.is_owner, r.is_tombstone());
+            let has = |r: &KnownSiteRecord| {
+                r.prefix == old.prefix && (r.is_owner || r.is_tombstone() || !old.is_owner)
+            };
+            !stored.iter().any(has) || !listed.iter().any(|r| what(r) == what(old))
         };
         if let Some(record) = again.iter().find(only_here) {
             let site = &record.prefix;
@@ -219,6 +234,11 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
             DelegateResponse::SitesStored => Ok(()),
             _ => Err("the site list was not replaced".into()),
         }
+    }
+
+    async fn current_has_key_of(&self, site: &str) -> Result<bool, String> {
+        let held = self.site_key(self.current, site).await?;
+        Ok(held.is_some_and(|k| signing_key_site(&k, site).as_deref() == Some(site)))
     }
 
     /// Give the current delegate this key of `site`, unless it has another one,

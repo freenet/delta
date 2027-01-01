@@ -1,7 +1,12 @@
+use super::super::delegate;
 use super::super::delegate_migration::correlation::{ERR_NO_SIGNING_KEY, ERR_NO_SIGNING_KEY_V1_V5};
-use super::super::delegate_migration::{run_delegate_migration, MigrationMarkerStore, TellDone};
+use super::super::delegate_migration::{
+    delta_delegate_lineage, run_delegate_migration, wasm_transport, MigrationMarkerStore, TellDone,
+};
 use super::super::delegate_migration_differential::{self as diff, block_on, prefix_of_seed, site};
 use super::*;
+use dioxus::prelude::*;
+use freenet_stdlib::prelude::{ApplicationMessage, OutboundDelegateMsg};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -454,6 +459,130 @@ fn a_site_that_an_open_tab_adds_to_an_earlier_delegate_is_not_forgotten() {
             .any(|r| r.prefix == prefix_of_seed(3));
         assert_eq!(listed, !replaces.get(), "{step} of {steps}");
         assert!(node.of(11).keys().contains(&seed(3)) || node.of(NOW).keys().contains(&seed(3)));
+    }
+}
+
+/// V12 has another key in the slot of site 1, whose key is in V5 too.
+#[test]
+fn another_key_in_a_slot_is_kept_and_does_not_keep_the_rest() {
+    let single = Delegate {
+        single: Some(seed(1)),
+        ..Default::default()
+    };
+    let mut last = with_sites(&[1, 2]);
+    last.slots.insert(prefix_of_seed(1), seed(9));
+    for now in [with_sites(&[1, 2]), with_sites(&[])] {
+        let mut now = now;
+        now.sites = last.sites.clone();
+        let has_it = !now.slots.is_empty();
+        let node = Node::with([(4, single.clone()), (11, last.clone()), (NOW, now)]);
+        node.clear();
+        // Only once the key of site 1 is safe, which the other may have hidden.
+        assert_eq!(node.of(11).keys().contains(&seed(9)), !has_it);
+        node.clear();
+        node.clear();
+        let held = node.of(NOW).keys();
+        if has_it {
+            assert_eq!(held, [seed(1), seed(2), seed(9)].into());
+            assert!(node.of(4).keys().is_empty() && node.of(11).keys().is_empty());
+            assert!(node.of(11).sites.is_empty());
+        } else {
+            // The walk brings it. Until then nothing is given up.
+            assert_eq!(node.of(4).keys(), [seed(1)].into());
+            assert_eq!(held, [seed(2)].into());
+        }
+    }
+}
+
+/// Sends as the page does, among the requests that the page sends itself.
+struct Page;
+
+impl DeltaDelegateChannel for Page {
+    type Error = &'static str;
+    async fn request(
+        &self,
+        target: &DelegateKey,
+        request: DelegateRequest,
+    ) -> Result<Option<DelegateResponse>, Self::Error> {
+        let slot = wasm_transport::send(target, &request);
+        Ok(correlation::ReplyFuture { slot }.await)
+    }
+}
+
+/// Run `task` in a page, with `node` answering everything in order.
+fn in_page<T>(node: &Node, task: impl std::future::Future<Output = T>) -> T {
+    // Nothing is left of an earlier page.
+    delegate::SENT_REQUESTS.with(|sent| sent.borrow_mut().clear());
+    wasm_transport::abort_pending();
+    let mut dom = VirtualDom::new(|| rsx! {});
+    dom.rebuild_in_place();
+    dom.in_runtime(|| {
+        let mut task = std::pin::pin!(task);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut sent = std::collections::VecDeque::new();
+        loop {
+            if let std::task::Poll::Ready(done) = task.as_mut().poll(&mut cx) {
+                return done;
+            }
+            sent.extend(delegate::SENT_REQUESTS.with(std::cell::RefCell::take));
+            let (to, request) = sent.pop_front().expect("waits for a reply in vain");
+            let generation = delegate::legacy_generation_of(&to).map_or(NOW, |g| g as u32);
+            let mut delegates = node.delegates.borrow_mut();
+            let there = delegates.get_mut(&generation);
+            let Some(reply) = there.and_then(|d| d.answer(generation, request)) else {
+                continue;
+            };
+            drop(delegates);
+            let mut payload = vec![];
+            ciborium::ser::into_writer(&reply, &mut payload).unwrap();
+            let reply = ApplicationMessage::new(payload);
+            let reply = vec![OutboundDelegateMsg::ApplicationMessage(reply)];
+            delegate::handle_delegate_response(to, reply);
+        }
+    })
+}
+
+/// For such a site the page asks every delegate for the key whenever a list
+/// arrives, and "no key" does not say which site it is about.
+#[test]
+fn an_own_site_without_a_key_does_not_keep_the_other_keys_from_being_cleared() {
+    let lineage = delta_delegate_lineage(delegate::LEGACY_DELEGATES);
+    for (generations, with_key, without) in [
+        (vec![11], 1, 1),
+        (vec![11], 4, 1),
+        (vec![11], 3, 3),
+        (vec![10, 11], 2, 1),
+        (vec![6], 2, 1),
+        (vec![4, 6, 9, 11], 3, 2),
+    ] {
+        let keys: Vec<u8> = (1..=with_key).collect();
+        let mut old = with_sites(&keys);
+        let missing = (20..20 + without).map(|t| site(&prefix_of_seed(t), "s"));
+        old.sites.extend(missing);
+        let now = Delegate {
+            sites: old.sites.clone(),
+            ..Default::default()
+        };
+        let mut all: Vec<_> = generations.iter().map(|g| (*g, old.clone())).collect();
+        if generations == [6] {
+            // V7 cannot hand out its keys.
+            all.push((NOW, with_sites(&keys)));
+        } else {
+            all.push((NOW, now));
+        }
+        let node = Node::with(all);
+        let there = |e: &&DelegateLineageEntry| generations.contains(&e.generation);
+        let earlier: Vec<_> = lineage.iter().filter(there).cloned().collect();
+        let current = delegate::current_delegate_key();
+        in_page(
+            &node,
+            clear_old_copies(&Page, &current, &earlier, None, &[]),
+        );
+        for generation in generations.iter().filter(|g| **g >= FIRST_WITH_SITE_SLOTS) {
+            let left = node.of(*generation).keys();
+            assert!(left.is_empty(), "{generations:?}: V{}", generation + 1);
+        }
+        assert_eq!(node.of(NOW).keys(), keys.into_iter().map(seed).collect());
     }
 }
 

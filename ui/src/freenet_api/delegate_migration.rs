@@ -1349,19 +1349,24 @@ pub fn delta_delegate_lineage(table: &[([u8; 32], [u8; 32])]) -> Vec<DelegateLin
 /// reply can be matched to a request only by (delegate key, reply shape, and
 /// whatever identity the reply itself carries).
 ///
-/// The migration awaits its own round-trips sequentially, so it never has more
-/// than ONE request outstanding and the registry holds at most one live slot. That
-/// does NOT make kind-matching sound on its own: the shipped sweep in
-/// `super::delegate` runs CONCURRENTLY from the same trigger and sends the
-/// SAME request kinds to the SAME delegates (`fire_legacy_migration`,
+/// Kind-matching alone is NOT sound: the shipped sweep in `super::delegate`
+/// runs CONCURRENTLY from the same trigger and sends the SAME request kinds to
+/// the SAME delegates (`fire_legacy_migration`,
 /// `migrate_per_prefix_signing_key`, `request_site_state_backup`, plus the
 /// stores its response arms issue). Mutual exclusion is not achievable either:
 /// the migration's own replies deliberately FALL THROUGH into those sweep arms
 /// (see `handle_delegate_response`), and the arms respond by sending more
 /// same-kind requests, so sweep traffic during the migration is guaranteed by
-/// design. The registry therefore accepts a reply for the slot only when it is
-/// consistent with the request, and every decision the adapter derives from a
-/// reply that carries no identity of its own is made safe under
+/// design. So EVERY request to a delegate parks a slot, also those whose reply
+/// nothing awaits, and the oldest slot that fits takes a reply. That is right
+/// as long as a delegate answers in order, which the node does. Otherwise one
+/// stray "no signing key" would shift all later answers by one: each request of
+/// `old_copies` would get the answer to the one before it.
+///
+/// A request that gets no reply, or a reply after its timeout, can still cause
+/// such a shift for a while. The registry therefore accepts a reply for a slot
+/// only when it is consistent with the request, and every decision the adapter
+/// derives from a reply that carries no identity of its own is made safe under
 /// mis-correlation at the point of decision (see
 /// [`DeltaSuccessorIo::has_signing_key`] and
 /// [`DeltaPredecessorIo::fetch_secrets`]).
@@ -1395,6 +1400,8 @@ pub mod correlation {
         SitesStored,
         /// `StoreSiteState` → `SiteStateStored`.
         SiteStateStored,
+        /// `SignPage`, `SignPageDeletion` and `SignConfig` → what was signed.
+        Signed,
     }
 
     /// What a pending request will accept as its answer.
@@ -1426,7 +1433,9 @@ pub mod correlation {
                 DelegateRequest::StoreSigningKey { .. } => ReplyKind::KeyStored,
                 DelegateRequest::StoreKnownSites { .. } => ReplyKind::SitesStored,
                 DelegateRequest::StoreSiteState { .. } => ReplyKind::SiteStateStored,
-                _ => return None,
+                DelegateRequest::SignPage { .. }
+                | DelegateRequest::SignPageDeletion { .. }
+                | DelegateRequest::SignConfig { .. } => ReplyKind::Signed,
             };
             let prefix = match request {
                 DelegateRequest::GetSiteState { prefix }
@@ -1470,6 +1479,12 @@ pub mod correlation {
                 (ReplyKind::KeyStored, DelegateResponse::KeyStored) => true,
                 (ReplyKind::SitesStored, DelegateResponse::SitesStored) => true,
                 (ReplyKind::SiteStateStored, DelegateResponse::SiteStateStored) => true,
+                (
+                    ReplyKind::Signed,
+                    DelegateResponse::SignedPage { .. }
+                    | DelegateResponse::SignedDeletion(_)
+                    | DelegateResponse::SignedConfig(_),
+                ) => true,
                 _ => false,
             }
         }
@@ -1516,13 +1531,15 @@ pub mod correlation {
             || msg == ERR_STORED_KEY_BAD_LEN
         {
             // The signing-key load path answers GetPublicKey, GetSigningKey
-            // and GetSigningKeyForPrefix (and the Sign* requests, which the
-            // migration never awaits). The V1–V5 wording is narrowed too: a
+            // and GetSigningKeyForPrefix, and the Sign* requests. The V1–V5 wording is narrowed too: a
             // concurrent sweep probe's "no key" from a V3–V5 delegate would
             // otherwise resolve an awaited GetKnownSites/GetSiteState and,
             // since an unanswered export sub-request fails the fetch, turn a
             // healthy predecessor `Unresponsive` for that load.
-            return matches!(kind, ReplyKind::PublicKey | ReplyKind::SigningKey);
+            return matches!(
+                kind,
+                ReplyKind::PublicKey | ReplyKind::SigningKey | ReplyKind::Signed
+            );
         }
         if msg == ERR_STORE_KEY_BAD_LEN {
             return kind == ReplyKind::KeyStored;
@@ -1746,7 +1763,7 @@ pub mod correlation {
 /// need an awaitable round-trip. The gap is closed by the
 /// [`correlation`] registry; this module contributes only the browser glue:
 /// the thread-local registry instance, the send, and the reply timeout.
-#[cfg(target_arch = "wasm32")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod wasm_transport {
     use super::correlation::{self, PendingRegistry, Slot};
     use super::*;
@@ -1762,6 +1779,7 @@ pub mod wasm_transport {
 
     thread_local! {
         static REGISTRY: PendingRegistry = const { PendingRegistry::new() };
+        #[cfg(target_arch = "wasm32")]
         /// Page-lifetime in-memory marker fallback used when `localStorage` is
         /// unavailable (such as inside the sandboxed gateway iframe). Shared
         /// across reconnect retries within the same page load so completed
@@ -1781,8 +1799,26 @@ pub mod wasm_transport {
         REGISTRY.with(|registry| registry.offer(responding_key, response))
     }
 
-    /// Whether any migration round-trip is currently awaiting a reply from
-    /// `target`.
+    /// Park a slot for the reply to `request`, which the caller sends at once.
+    pub fn expect(target: &DelegateKey, request: &DelegateRequest) -> Slot {
+        let slot = REGISTRY.with(|registry| registry.register(target, request));
+        let slot = slot.unwrap_or_default();
+        arm_timeout(slot.clone());
+        slot
+    }
+
+    /// Send `request`. All requests to a delegate go through here, or else
+    /// through [`expect`]: see [`correlation`].
+    pub fn send(target: &DelegateKey, request: &DelegateRequest) -> Slot {
+        let slot = expect(target, request);
+        let abort_slot = slot.clone();
+        super::super::delegate::send_to_delegate_key_pub(request, target.clone(), move || {
+            correlation::mark_aborted(&abort_slot)
+        });
+        slot
+    }
+
+    /// Whether any request is currently awaiting a reply from `target`.
     pub fn has_pending_for(target: &DelegateKey) -> bool {
         REGISTRY.with(|registry| registry.has_pending_for(target))
     }
@@ -1822,28 +1858,7 @@ pub mod wasm_transport {
             let generation = self.generation;
             let stale_before_send =
                 !super::super::delegate::secret_migration_generation_is_current(generation);
-            let slot = if stale_before_send {
-                None
-            } else {
-                match REGISTRY.with(|registry| registry.register(target, &request)) {
-                    Some(slot) => {
-                        let abort_slot = slot.clone();
-                        super::super::delegate::send_to_delegate_key_pub(
-                            &request,
-                            target.clone(),
-                            move || correlation::mark_aborted(&abort_slot),
-                        );
-                        arm_timeout(slot.clone());
-                        Some(slot)
-                    }
-                    None => {
-                        // A request the delegate does not understand is never sent.
-                        let slot: Slot = Slot::default();
-                        correlation::mark_timed_out(&slot);
-                        Some(slot)
-                    }
-                }
-            };
+            let slot = (!stale_before_send).then(|| send(target, &request));
             async move {
                 let Some(slot) = slot else {
                     return Err(ChannelDisconnected);
@@ -1864,6 +1879,9 @@ pub mod wasm_transport {
     /// predecessor silence.
     const SUSPEND_DRIFT_ALLOWANCE_MS: f64 = 10_000.0;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn arm_timeout(_: Slot) {}
+
     /// Fire a timer that marks the slot timed-out, so a silent predecessor
     /// resolves as `Ok(None)` (→ `Unresponsive`) instead of hanging the walk.
     ///
@@ -1872,6 +1890,7 @@ pub mod wasm_transport {
     /// mark the slot `aborted` instead of `timed_out` so `WasmChannel` surfaces
     /// `Err(ChannelDisconnected)` (`Unresponsive { error: Some(_) }`) and
     /// refuses to seal the walk.
+    #[cfg(target_arch = "wasm32")]
     fn arm_timeout(slot: Slot) {
         let started_ms = js_sys::Date::now();
         wasm_bindgen_futures::spawn_local(async move {
@@ -1894,9 +1913,11 @@ pub mod wasm_transport {
     /// See [`MigrationMarkerStore`] for why markers cannot live in the delegate
     /// (no generic secret-set request, and adding one would re-key it) and what
     /// the page-lifetime fallback costs in the gateway iframe.
+    #[cfg(target_arch = "wasm32")]
     #[derive(Default)]
     pub struct BrowserMarkers;
 
+    #[cfg(target_arch = "wasm32")]
     impl BrowserMarkers {
         fn storage_key(predecessor: &DelegateKey) -> String {
             format!(
@@ -1906,6 +1927,7 @@ pub mod wasm_transport {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     impl MigrationMarkerStore for BrowserMarkers {
         type Error = core::convert::Infallible;
 
@@ -3843,7 +3865,7 @@ mod tests {
                 "{}{}",
                 "correlation::mark_", "aborted(&abort_slot)"
             )),
-            "WasmChannel::request must abort the slot on send failure"
+            "send must abort the slot on send failure"
         );
         let load_fn = wasm_mod
             .split("fn load(")
