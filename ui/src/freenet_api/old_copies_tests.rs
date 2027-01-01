@@ -184,7 +184,7 @@ fn long_time_user(second: bool) -> Node {
     let mut mixed = with_sites(&[1, 2, 3]);
     mixed.single = Some(seed(1));
     // Site 4 was removed from the list. Its key stayed.
-    let removed = KnownSiteRecord::tombstone(&prefix_of_seed(4));
+    let removed = KnownSiteRecord::tombstone(prefix_of_seed(4));
     let mut last = with_sites(&[1, 2, 3, 4]);
     last.sites[3] = removed.clone();
     if second {
