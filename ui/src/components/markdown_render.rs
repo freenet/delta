@@ -15,6 +15,7 @@
 //! messages.
 
 use super::page_view::{finalize_anchors, inject_heading_ids};
+use std::ops::Range;
 
 /// Bounds on the work spent rendering one text as markdown. Text past any of
 /// them is shown as plain text. The values used are `LIMITS`; tests use
@@ -58,7 +59,8 @@ struct Limits {
 ///   document (the largest markdown file across the Freenet and mediator
 ///   repositories is under 60 KiB). Ordinary text this long renders in about
 ///   0.1 s; the slowest text found that passes every limit takes about 0.7 s
-///   natively and 1 s in the browser. (The patched `markdown` build parses
+///   natively and 1 s in the browser, or twice that if it also has page links
+///   and may have code (see `literal_ranges`). (The patched `markdown` build parses
 ///   in time linear in a document's length apart from the inline cost below;
 ///   the 1.0.0 release is quadratic, so this limit is only safe with it.)
 /// - `line_nesting`: the same as River. Parser time grows faster than
@@ -116,14 +118,15 @@ pub(super) fn render_page_html(
 
 /// Render a page's stored content for the page view.
 ///
-/// `resolve_links(content, max_len)` rewrites Delta's `[[...]]` page links
-/// into markdown, or returns `None` if the result would be longer than
+/// `resolve_links(content, literal, max_len)` rewrites Delta's `[[...]]` page
+/// links into markdown, except in the `literal` ranges (see
+/// `literal_ranges`), or returns `None` if the result would be longer than
 /// `max_len`. It is only called for content within the size limit, and its
 /// result goes through the same limits as any other text. Content that is
 /// too long, or too costly to render, is shown as written, as plain text.
 pub(super) fn render_page_view_html(
     content: &str,
-    resolve_links: impl FnOnce(&str, usize) -> Option<String>,
+    resolve_links: impl FnOnce(&str, &[Range<usize>], usize) -> Option<String>,
     rewrite_freenet_hrefs: bool,
     own_contract_id: Option<&str>,
 ) -> String {
@@ -139,7 +142,7 @@ pub(super) fn render_page_view_html(
 fn render_page_view_html_with(
     limits: &Limits,
     content: &str,
-    resolve_links: impl FnOnce(&str, usize) -> Option<String>,
+    resolve_links: impl FnOnce(&str, &[Range<usize>], usize) -> Option<String>,
     rewrite_freenet_hrefs: bool,
     own_contract_id: Option<&str>,
 ) -> String {
@@ -148,7 +151,10 @@ fn render_page_view_html_with(
     if content.len() > limits.source_bytes {
         return plain_text_to_html(content);
     }
-    match resolve_links(content, limits.source_bytes) {
+    let Some(literal) = literal_ranges(content, limits) else {
+        return plain_text_to_html(content);
+    };
+    match resolve_links(content, &literal, limits.source_bytes) {
         Some(resolved) => render_page_html_with(
             limits,
             &resolved,
@@ -579,6 +585,43 @@ fn longest_possible_definition(text: &str) -> usize {
     longest
 }
 
+/// The byte ranges of `content` that markdown shows as source: code spans,
+/// code blocks and HTML. In order, without overlaps. Empty if `content` has
+/// no `[[`, since only page links need them. `None` if finding them is too
+/// costly, which is when `content` is too costly to render.
+///
+/// This parses `content` once more than rendering does, so it first rules out
+/// text that cannot contain any: code needs a backtick, a `~~~`, a tab or
+/// four spaces, and HTML needs a `<`.
+fn literal_ranges(content: &str, limits: &Limits) -> Option<Vec<Range<usize>>> {
+    use markdown::mdast::Node;
+
+    let possible = content.contains("[[")
+        && (content.contains(['`', '\t', '<'])
+            || content.contains("~~~")
+            || content.contains("    "));
+    if !possible {
+        return Some(Vec::new());
+    }
+    markdown_parse_cost(content, limits)?;
+    let tree = markdown::to_mdast(content, &markdown::ParseOptions::gfm()).ok()?;
+    let mut ranges = Vec::new();
+    // Takes the tree apart while walking it, for the reason `drop_mdast` does.
+    let mut stack = vec![tree];
+    while let Some(mut node) = stack.pop() {
+        if let Node::Code(_) | Node::InlineCode(_) | Node::Html(_) = node {
+            if let Some(position) = node.position() {
+                ranges.push(position.start.offset..position.end.offset);
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            stack.append(children);
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    Some(ranges)
+}
+
 /// Drop a markdown AST without recursing: the tree's own `Drop` recurses once
 /// per nesting level, which overflows the stack on deeply nested text.
 fn drop_mdast(root: markdown::mdast::Node) {
@@ -737,7 +780,13 @@ mod tests {
                 .collect();
             let rendered = std::panic::catch_unwind(|| {
                 render_every_way(&text);
-                exact_reference_expansion(&text, 0)
+                exact_reference_expansion(&text, 0);
+                // Ranges slice the text without panicking, in order.
+                let mut end = 0;
+                for range in literal_ranges(&text, &LIMITS).unwrap_or_default() {
+                    assert!(range.start >= end && !text[range.clone()].is_empty());
+                    end = range.end;
+                }
             });
             assert!(rendered.is_ok(), "rendering {text:?} panicked");
         }
@@ -767,6 +816,47 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("walking a deep markdown tree panicked");
+    }
+
+    /// Code and HTML are found in order, and not looked for in text that is
+    /// too costly to render or has no page links.
+    #[test]
+    fn literal_ranges_are_found_within_the_limits() {
+        let found = |text: &str| -> Option<Vec<String>> {
+            let ranges = literal_ranges(text, &SMALL)?;
+            Some(ranges.into_iter().map(|r| text[r].to_string()).collect())
+        };
+        assert_eq!(
+            found("[[ `a` *`b`* <i>\n\n- ~~~\n  c\n  ~~~\n\n`d`").unwrap(),
+            ["`a`", "`b`", "<i>", "~~~\n  c\n  ~~~", "`d`"]
+        );
+        assert_eq!(found("`a`"), Some(vec![]));
+        assert_eq!(found("[[a]]"), Some(vec![]));
+        let deep = "- ".repeat(SMALL.line_nesting + 1);
+        assert_eq!(found(&format!("[[ `a`\n{deep}")), None);
+    }
+
+    /// Emphasis nested as deep as the limits allow does not overflow a small
+    /// stack when looking for code.
+    #[test]
+    fn literal_ranges_are_found_without_recursion() {
+        let nested = |depth: usize| {
+            let (open, close) = ("*_".repeat(depth), "_*".repeat(depth));
+            format!("[[{open}`a`{close}")
+        };
+        let text = nested(3_000);
+        assert!(markdown_parse_cost(&text, &LIMITS).is_some());
+        assert!(markdown_parse_cost(&nested(3_100), &LIMITS).is_none());
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let ranges = literal_ranges(&text, &LIMITS).unwrap();
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(&text[ranges[0].clone()], "`a`");
+            })
+            .expect("spawn")
+            .join()
+            .expect("looking for code in deep nesting panicked");
     }
 
     /// The deepest nesting across lines that the limits allow renders, on a
@@ -1306,7 +1396,7 @@ mod tests {
         let html = render_page_view_html_with(
             &SMALL,
             &over,
-            |_, _| panic!("resolved links in text over the size limit"),
+            |_, _, _| panic!("resolved links in text over the size limit"),
             true,
             None,
         );
@@ -1317,7 +1407,7 @@ mod tests {
         let html = render_page_view_html_with(
             &SMALL,
             content,
-            |text, max| {
+            |text, _, max| {
                 assert_eq!(text, content);
                 max_seen = Some(max);
                 None
@@ -1332,10 +1422,15 @@ mod tests {
         // the content as written.
         let deep = format!("{}x", "- ".repeat(SMALL.line_nesting + 1));
         let html =
-            render_page_view_html_with(&SMALL, "[[P]]", |_, _| Some(deep.clone()), true, None);
+            render_page_view_html_with(&SMALL, "[[P]]", |_, _, _| Some(deep.clone()), true, None);
         assert_eq!(html, plain_text_to_html("[[P]]"));
-        let html =
-            render_page_view_html_with(&SMALL, "[[P]]", |_, _| Some("[P](#p)".into()), true, None);
+        let html = render_page_view_html_with(
+            &SMALL,
+            "[[P]]",
+            |_, _, _| Some("[P](#p)".into()),
+            true,
+            None,
+        );
         assert!(html.contains("<a href=\"#p\">P</a>"), "{html}");
     }
 

@@ -4,6 +4,7 @@ use crate::state;
 use crate::state::SiteRole;
 use delta_core::PageId;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 #[component]
 pub fn PageView() -> Element {
@@ -264,7 +265,7 @@ fn page_content_html(
 ) -> String {
     super::markdown_render::render_page_view_html(
         content,
-        |text, max_len| resolve_page_links(text, prefix, pages, max_len, &mut 0),
+        |text, literal, max_len| resolve_page_links(text, literal, prefix, pages, max_len, &mut 0),
         rewrite_freenet_hrefs,
         own_contract_id,
     )
@@ -738,11 +739,19 @@ fn slugify_heading(text: &str) -> String {
 ///   [[Page Title]]       - link by page title (user-friendly)
 ///   [[Page Title|Label]] - link by title with custom display text
 ///
-/// `work` counts the bytes searched for `[[` and `]]`, plus the bytes of
-/// each page title a link copies. Each byte of `content` is searched at most
-/// once, and scanning stops at the last `]]`.
+/// A link to a page that does not exist is struck through (see
+/// `broken_link`), or left as written if it has code or HTML in it. Only
+/// `[[id|Display Text]]` is a link even then. A `]]` closes the nearest `[[`
+/// before it.
+///
+/// `literal` is the ranges of `content` that are code or HTML, in order and
+/// without overlaps. Brackets in them are ordinary text.
+///
+/// `work` counts the bytes searched for `[[` and `]]`, each at most once,
+/// plus the bytes of each page title a link copies.
 fn resolve_page_links(
     content: &str,
+    literal: &[Range<usize>],
     prefix: &str,
     pages: Option<&BTreeMap<PageId, delta_core::Page>>,
     max_len: usize,
@@ -751,24 +760,33 @@ fn resolve_page_links(
     let work_budget = max_len.saturating_mul(RESOLVE_WORK_PER_BYTE);
     let mut titles = TitleIndex::new(pages);
     let mut result = String::with_capacity(content.len().min(max_len));
-    let mut rest = content;
+    // `content[..copied]` is done, `content[..at]` is searched, and
+    // `literal[..passed]` ends before the last brackets found.
+    let (mut copied, mut at, mut passed) = (0, 0, 0);
+    let mut open = None;
 
-    loop {
-        let Some(start) = rest.find("[[") else {
-            *work += rest.len();
-            break;
+    while let Some(offset) = find_brackets(&content[at..]) {
+        let found = at + offset;
+        *work += offset + 2;
+        at = found + 2;
+        while literal.get(passed).is_some_and(|r| r.end <= found) {
+            passed += 1;
+        }
+        if let Some(range) = literal.get(passed).filter(|r| r.start <= found) {
+            at = at.max(range.end);
+            continue;
+        }
+        if content[found..].starts_with("[[") {
+            open = Some(found);
+            continue;
+        }
+        let Some(start) = open.take() else {
+            continue;
         };
-        *work += start + 2;
-        let after_open = &rest[start + 2..];
-        let Some(end) = after_open.find("]]") else {
-            // No `]]` remains, so no later `[[` can open a link either.
-            *work += after_open.len();
-            break;
-        };
-        *work += end + 2;
-        result.push_str(&rest[..start]);
+        result.push_str(&content[copied..start]);
+        copied = at;
 
-        let link_content = &after_open[..end];
+        let link_content = &content[start + 2..found];
         let resolved = if let Some((first, display)) = link_content.split_once('|') {
             // [[first|display]] - first could be ID or title
             // The display text is always used as the rendered link text
@@ -809,17 +827,53 @@ fn resolve_page_links(
             })
         };
 
-        result.push_str(&resolved.unwrap_or_else(|| {
-            // Broken link - render as styled warning text
-            format!("<span style=\"color: var(--color-text-muted); text-decoration: line-through;\" title=\"Page not found\">[[{link_content}]]</span>")
-        }));
-        rest = &after_open[end + 2..];
+        match resolved {
+            Some(link) => result.push_str(&link),
+            // Striking would show code in the link as its source.
+            None if passed > 0 && literal[passed - 1].start > start => {
+                result.push_str(&content[start..at]);
+            }
+            None => result.push_str(&broken_link(link_content)),
+        }
         if result.len() > max_len || *work > work_budget {
             return None;
         }
     }
-    result.push_str(rest);
+    *work += content.len() - at;
+    result.push_str(&content[copied..]);
     (result.len() <= max_len).then_some(result)
+}
+
+/// Where the first `[[` or `]]` in `text` starts.
+fn find_brackets(text: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(2)
+        .position(|pair| pair == b"[[" || pair == b"]]")
+}
+
+/// Markdown for a `[[...]]` link to a page that does not exist: as written,
+/// with the text between the brackets struck through if it is on one line and
+/// has no backtick. That text is escaped,
+/// so none of it is read as markdown. The `~~` go inside the brackets because
+/// there they work whatever is next to the link.
+fn broken_link(link_content: &str) -> String {
+    let name = link_content.trim();
+    // Markdown could end the paragraph at a line break, leaving the `~~`
+    // visible. Escaping a backtick could turn the text around the link into
+    // code.
+    if name.is_empty() || link_content.contains(['\n', '\r', '`']) {
+        return format!("[[{link_content}]]");
+    }
+    let mut link = String::with_capacity(name.len() + 8);
+    link.push_str("[[~~");
+    for c in name.chars() {
+        if c.is_ascii_punctuation() {
+            link.push('\\');
+        }
+        link.push(c);
+    }
+    link.push_str("~~]]");
+    link
 }
 
 /// Most work `resolve_page_links` does per byte of its output limit: one for
@@ -1450,13 +1504,13 @@ mod tests {
         }
 
         fn resolve(content: &str, pages: &BTreeMap<PageId, Page>, max: usize) -> Option<String> {
-            resolve_page_links(content, PREFIX, Some(pages), max, &mut 0)
+            resolve_page_links(content, &[], PREFIX, Some(pages), max, &mut 0)
         }
 
         /// Work done resolving `content`, with no output limit.
         fn work(content: &str, pages: &BTreeMap<PageId, Page>) -> usize {
             let mut work = 0;
-            resolve_page_links(content, PREFIX, Some(pages), usize::MAX / 8, &mut work);
+            resolve_page_links(content, &[], PREFIX, Some(pages), usize::MAX / 8, &mut work);
             work
         }
 
@@ -1474,8 +1528,7 @@ mod tests {
                 "[Home](#AbCdEfGhJk/1/home) [who](#AbCdEfGhJk/2/about-us) \
                  [About Us](#AbCdEfGhJk/2/about-us) [team](#AbCdEfGhJk/2/about-us) \
                  [Home](#AbCdEfGhJk/1/home) \
-                 <span style=\"color: var(--color-text-muted); text-decoration: line-through;\" title=\"Page not found\">[[9]]</span> \
-                 <span style=\"color: var(--color-text-muted); text-decoration: line-through;\" title=\"Page not found\">[[x|y]]</span> [["
+                 [[~~9~~]] [[~~x\\|y~~]] [["
             );
         }
 
@@ -1516,7 +1569,7 @@ mod tests {
             let long = "[[missing]] ".repeat(16);
             let mut stopped = 0;
             assert_eq!(
-                resolve_page_links(&long, PREFIX, Some(&pages), 256, &mut stopped),
+                resolve_page_links(&long, &[], PREFIX, Some(&pages), 48, &mut stopped),
                 None
             );
             assert!(stopped < work(&long, &pages) / 4, "{stopped}");
@@ -1542,6 +1595,119 @@ mod tests {
             }
             // The boundary itself: exactly the budget is allowed.
             assert_eq!(work_for(4, 121), budget);
+        }
+
+        fn page_html(content: &str) -> String {
+            let pages = pages(&[(1, "Home"), (2, "About Us")]);
+            page_content_html(content, PREFIX, Some(&pages), true, None)
+        }
+
+        const HOME: &str = "<a href=\"#AbCdEfGhJk/1/home\">Home</a>";
+
+        /// A link to a page that does not exist reads as it was written, with
+        /// the page name struck through, whatever is around or in it.
+        #[test]
+        fn broken_links_are_struck_through() {
+            for (content, expected) in [
+                ("See [[Gone]].", "<p>See [[<del>Gone</del>]].</p>"),
+                ("[[9]]", "<p>[[<del>9</del>]]</p>"),
+                // No space around it.
+                ("a[[Gone]]b", "<p>a[[<del>Gone</del>]]b</p>"),
+                ("~[[Gone]]", "<p>~[[<del>Gone</del>]]</p>"),
+                // A name that is markdown itself is not read as markdown.
+                ("[[*a* ~b~|c]]", "<p>[[<del>*a* ~b~|c</del>]]</p>"),
+                ("[[!a\\]]", "<p>[[<del>!a\\</del>]]</p>"),
+                ("[[&amp; <x]]", "<p>[[<del>&amp;amp; &lt;x</del>]]</p>"),
+                (
+                    "[[https://a.example]]",
+                    "<p>[[<del>https://a.example</del>]]</p>",
+                ),
+                // Nothing to strike, or not on one line.
+                ("[[]] [[ ]]", "<p>[[]] [[ ]]</p>"),
+                ("[[a\nb]]", "<p>[[a\nb]]</p>"),
+                ("[[\n\na]]", "<p>[[</p>\n<p>a]]</p>"),
+                // Backticks in the name pair with none outside, as written.
+                ("` [[``a]]", "<p>` [[``a]]</p>"),
+                ("```[[a`]]\n\n*b*", "<p>```[[a`]]</p>\n<p><em>b</em></p>"),
+            ] {
+                assert_eq!(page_html(content), expected, "{content:?}");
+            }
+            // A `|` in it does not split a table cell.
+            let table = page_html("| a | b |\n| - | - |\n| [[x|y]] | c |");
+            assert!(table.contains("<td>[[<del>x|y</del>]]</td>"), "{table}");
+            assert!(table.contains("<td>c</td>"), "{table}");
+        }
+
+        /// `[[...]]` in code, or in HTML shown as source, stays as written,
+        /// and links around it still resolve.
+        #[test]
+        fn links_in_code_are_left_alone() {
+            for (content, expected) in [
+                ("`[[Home]]`", "<code>[[Home]]</code>"),
+                ("`[[Gone]]`", "<code>[[Gone]]</code>"),
+                ("`` a`[[Home]] ``", "<code>a`[[Home]]</code>"),
+                ("é `[[Home]]`", "é <code>[[Home]]</code>"),
+                ("```\n[[Home]]\n```", "<code>[[Home]]\n</code>"),
+                ("~~~md\n[[Home]]\n~~~", ">[[Home]]\n</code>"),
+                // A fence that is never closed runs to the end.
+                ("```\n[[Home]]", "<code>[[Home]]\n</code>"),
+                ("> ```\n> [[Home]]\n> ```", "<code>[[Home]]\n</code>"),
+                ("- a\n\n      [[Home]]", "<code>[[Home]]\n</code>"),
+                ("    [[Home]]", "<code>[[Home]]\n</code>"),
+                ("\t[[Home]]", "<code>[[Home]]\n</code>"),
+                (
+                    "<div>\n[[Gone]]\n</div>",
+                    "&lt;div&gt;\n[[Gone]]\n&lt;/div&gt;",
+                ),
+                // Code between brackets that are not a link.
+                ("[[ `x` ]]", "[[ <code>x</code> ]]"),
+            ] {
+                let html = page_html(content);
+                assert!(html.contains(expected), "{content:?}: {html}");
+                assert!(!html.contains(HOME), "{content:?}: {html}");
+                let html = page_html(&format!("[[1]]\n\n{content}"));
+                assert!(html.contains(expected), "{content:?}: {html}");
+                assert_eq!(html.matches(HOME).count(), 1, "{content:?}: {html}");
+            }
+
+            // A byte order mark at the start shifts nothing.
+            let html = page_html("\u{feff}`[[Home]]`[[Home]]`[[Home]]`");
+            let code = "<code>[[Home]]</code>";
+            assert_eq!(html, format!("<p>{code}{HOME}{code}</p>"));
+
+            // Backticks that open no code span hide nothing.
+            for content in ["` [[Home]]", "\\`[[Home]]\\`"] {
+                let html = page_html(content);
+                assert!(html.contains(HOME), "{content:?}: {html}");
+            }
+            // Code may be a link's text.
+            assert_eq!(
+                page_html("[[1|`x`]]"),
+                "<p><a href=\"#AbCdEfGhJk/1/home\"><code>x</code></a></p>"
+            );
+        }
+
+        /// Brackets in code neither open nor close a link outside it, and a
+        /// stray `[[` does not take the next link with it.
+        #[test]
+        fn brackets_in_code_do_not_pair_with_brackets_outside() {
+            for (content, expected) in [
+                (
+                    "Type `[[` and `]]` for [[1]]",
+                    "Type <code>[[</code> and <code>]]</code> for ",
+                ),
+                (
+                    "A [[ then `[[Gone]]` and [[1]]",
+                    "A [[ then <code>[[Gone]]</code> and ",
+                ),
+                ("`[[` ]] [[1]]", "<code>[[</code> ]] "),
+            ] {
+                assert_eq!(
+                    page_html(content),
+                    format!("<p>{expected}{HOME}</p>"),
+                    "{content:?}"
+                );
+            }
         }
 
         /// The page view renders through the bounded renderer: costly content

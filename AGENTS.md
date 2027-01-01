@@ -60,6 +60,8 @@ Page signatures use v2 format (`delta:page:v2:`) which covers: page_id, title, c
 - `[[2]]` - renders as current page title, auto-updates on rename
 - `[[2|custom text]]` - renders as "custom text", never changes
 - `[[Page Title]]` - title lookup, renders as title
+- A link to a page that does not exist renders as written, struck through if it is on one line and has no backtick or HTML in it. Only `[[id|custom text]]` stays a link
+- In code, `[[...]]` is ordinary text
 
 Autocomplete inserts `[[id]]` format.
 
