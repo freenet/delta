@@ -66,9 +66,9 @@ state = "00000001f73d2e0025d18d27e353f45a80e1e7e77e5fcdac315bc81160b9dc6ee0c0b8e
 app_id = "delta.site-delegate"
 wasm_path = "ui/public/contracts/site_delegate.wasm"
 pointer_key = "ES2hnErmSh9Aip4862ZDKQCNvMeryfhj6b7FfpP5qmyZ"
-version = 2
-code_hash = "386466880f5ea96a279146f9c0f658ae18a4bd74c8b0736e715b3d6296ab9a07"
-state = "00000002386466880f5ea96a279146f9c0f658ae18a4bd74c8b0736e715b3d6296ab9a07d8981c943559cf86387c06775a0b38a15f58ad57dbe9ae09ad7bedc5eda6b363049d7abd0f45639d133c1a71f7044bf4423789df17ab32c10602ba5fc20acd0a"
+version = 3
+code_hash = "0ba8555caf993405f1c987838ca3df4fc39ca53c1a3f587ff6abbbcd805fefd7"
+state = "000000030ba8555caf993405f1c987838ca3df4fc39ca53c1a3f587ff6abbbcd805fefd77f48f09e721f0dbe07671b7c05ccd1d78e9c910a4481cc8541176b071c9f2916e3baf7912ae8908f0908d3a99ab5bbf07a5f314939011ee98d8a49c6caa99006"
 # SCOPE, and it matters most here. Resolving this pointer tells you the
 # delegate's current key. It does NOT tell you the user's secrets came with it:
 # delegate secrets move only when Delta's own UI has run on that user's node, so

@@ -405,7 +405,7 @@ pub enum FetchError<E> {
 /// key here": absence, in either generation's wording, or a stored value that
 /// is not a key. Both are stable facts about the predecessor's storage, so they
 /// are answers, not failures to answer.
-fn is_no_usable_signing_key(msg: &str) -> bool {
+pub(super) fn is_no_usable_signing_key(msg: &str) -> bool {
     msg == correlation::ERR_NO_SIGNING_KEY
         || msg == correlation::ERR_NO_SIGNING_KEY_V1_V5
         || msg == correlation::ERR_STORED_KEY_BAD_LEN
@@ -520,7 +520,7 @@ impl<C: DeltaDelegateChannel> PredecessorSecretsIo for DeltaPredecessorIo<'_, C>
                 .await?
             {
                 DelegateResponse::SigningKey(bytes) => {
-                    if !bytes.is_empty() {
+                    if !bytes.is_empty() && bytes != super::old_copies::BLANK_KEY {
                         pairs.push((SECRET_SIGNING_KEY_LEGACY.as_bytes().to_vec(), bytes));
                     }
                 }
@@ -643,7 +643,8 @@ pub fn per_prefix_signing_key(prefix: &str) -> String {
 }
 
 /// The site prefix `key_bytes` ACTUALLY belongs to, derived from its public
-/// half. `None` if the bytes are not a 32-byte Ed25519 seed.
+/// half. `None` if the bytes are not a 32-byte Ed25519 seed, or if the slot was
+/// cleared (see [`super::old_copies`]).
 ///
 /// A site's identity IS its keypair (`prefix = base58(pubkey)[..10]`), so a
 /// signing key carries its own attribution. That is the module's defence
@@ -657,6 +658,9 @@ pub fn per_prefix_signing_key(prefix: &str) -> String {
 /// regardless of which request a reply actually answered.
 pub fn signing_key_prefix(key_bytes: &[u8]) -> Option<String> {
     let arr: [u8; 32] = key_bytes.try_into().ok()?;
+    if arr == super::old_copies::BLANK_KEY {
+        return None;
+    }
     let sk = ed25519_dalek::SigningKey::from_bytes(&arr);
     Some(delta_core::pubkey_to_prefix(&sk.verifying_key()))
 }
@@ -1220,6 +1224,26 @@ pub async fn run_delegate_migration<C: DeltaDelegateChannel, M: MigrationMarkerS
     .await
 }
 
+/// The entries of `lineage` that this node has: those that answered the walk, or
+/// any other request of this page (`observed_legacy_mask`).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn installed_predecessors(
+    lineage: &[DelegateLineageEntry],
+    report: &DelegateMigrationReport,
+    observed_legacy_mask: u64,
+) -> Vec<DelegateLineageEntry> {
+    use freenet_migrate::PredecessorMigration::Unresponsive;
+    let silent = |generation: u32| {
+        let observed = observed_legacy_mask & 1u64.checked_shl(generation).unwrap_or(0) != 0;
+        let unanswered = |p: &freenet_migrate::PredecessorMigration| {
+            p.generation() == generation && matches!(p, Unresponsive { error: None, .. })
+        };
+        !observed && report.predecessors.iter().any(unanswered)
+    };
+    let installed = lineage.iter().filter(|e| !silent(e.generation));
+    installed.cloned().collect()
+}
+
 /// Whether `report` represents a clean secret-migration pass that may seal
 /// page-load completion (paired with a live post-walk current-delegate ping).
 ///
@@ -1449,6 +1473,8 @@ pub mod correlation {
     pub const ERR_STORED_KEY_BAD_LEN: &str = "stored key is not 32 bytes";
     /// The current delegate's `StoreSigningKey` length rejection.
     pub const ERR_STORE_KEY_BAD_LEN: &str = "signing key must be 32 bytes";
+    /// The current delegate's answer when the node did not store something.
+    pub const ERR_NOT_STORED: &str = "the node could not store this";
     /// Prefix of the current delegate's `GetKnownSites` decode failure.
     pub const ERR_KNOWN_SITES_DECODE_PREFIX: &str = "deserialize known sites: ";
     /// Prefix of the current delegate's site-state absence answer; the rest of
@@ -1486,6 +1512,12 @@ pub mod correlation {
         }
         if msg == ERR_STORE_KEY_BAD_LEN {
             return kind == ReplyKind::KeyStored;
+        }
+        if msg == ERR_NOT_STORED {
+            return matches!(
+                kind,
+                ReplyKind::KeyStored | ReplyKind::SitesStored | ReplyKind::SiteStateStored
+            );
         }
         if msg.starts_with(ERR_KNOWN_SITES_DECODE_PREFIX) {
             return kind == ReplyKind::KnownSites;
@@ -2086,6 +2118,10 @@ mod tests {
                 "store-key length rejection",
             ),
             (
+                format!("\"{}\"", correlation::ERR_NOT_STORED),
+                "failed store",
+            ),
+            (
                 format!("\"{}{{e}}\"", correlation::ERR_KNOWN_SITES_DECODE_PREFIX),
                 "known-sites decode failure",
             ),
@@ -2127,6 +2163,20 @@ mod tests {
         assert!(registry.offer(&target, &genuine));
         let got = diff::block_on(correlation::ReplyFuture { slot });
         assert!(matches!(got, Some(DelegateResponse::KnownSites(_))));
+    }
+
+    #[test]
+    fn a_failed_store_answers_only_a_store() {
+        let target = diff::delegate_key([0x12; 32]);
+        let failed = DelegateResponse::Error(correlation::ERR_NOT_STORED.into());
+        let answers = |request| {
+            let registry = correlation::PendingRegistry::new();
+            registry.register(&target, &request).unwrap();
+            registry.offer(&target, &failed)
+        };
+        assert!(answers(DelegateRequest::StoreKnownSites { sites: vec![] }));
+        assert!(!answers(DelegateRequest::GetKnownSites));
+        assert!(!answers(DelegateRequest::GetSigningKey));
     }
 
     /// Defect 2, transport half: a `SiteState` reply echoes its prefix, so a

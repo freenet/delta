@@ -69,6 +69,8 @@ Autocomplete inserts `[[id]]` format.
 
 The messages in `delta_core::DelegateRequest` are frozen, because old delegates must understand them. The second format's messages are a separate type, `SiteRequest` in `delegates/protocol`, and they carry a request id.
 
+The delegate serves only Delta: the two web addresses in `DELTA_APPS` (`delegates/site-delegate/src/lib.rs`), which are also in `published-contract/contract-id.txt` and `contract-id-pq.txt`. The second is the address that Delta will move to (freenet/freenet-core#6568). Nothing is published there yet. Its key file is `~/.config/delta/web-container-keys-pq.toml`. Before the first publish there, `fdev website address --key` with that file must print the same address, with `fdev` from a release that has this command. A copy of Delta at any other address, such as a test copy, gets only refusals from the delegate.
+
 Ask the delegate nothing until the node has answered its registration (`delegate_registered`). A request sent right behind the registration can overtake it and fail, and the page then shows no sites.
 
 ### Known-Sites Tombstone Convention
@@ -118,6 +120,8 @@ When `site_delegate.wasm` changes, stored secrets (signing keys, known sites, si
 
 - **Hand-rolled sweep**, `fire_legacy_migration()` (`delegate.rs:1954-2028`): owns UI-state restoration (site list reconciliation, contract GETs, hash-route replay). Once the current delegate's KnownSites response has arrived, it sends GetPublicKey/GetKnownSites/GetSigningKey to each legacy delegate, skipping any request that generation's WASM cannot deserialize. **Every legacy fan-out goes through `legacy_targets` / `legacy_sweep_plan` / `site_state_follow_ups`**, which consult `PredecessorCapabilities` (`delegate_migration.rs`, measured from the WASM blobs): a request an old generation cannot decode only fails, logging an ERROR on the gateway for every page load (delta#112). `every_legacy_fan_out_is_capability_gated` pins this. **Send order is load-bearing**: the first non-empty legacy reply latches `CURRENT_SITES_LOADED` and calls `save_known_sites()`, after which `skip_older_legacy` discards every remaining generation but the newest.
 - **Crate walk**, `start_delegate_secret_migration()` (`delegate.rs:1652`) via `freenet_migrate::migrate_delegate_secrets`: owns walk order, durable per-predecessor markers, never-clobber writes.
+
+When the walk ends, `clear_old_copies()` (`ui/src/freenet_api/old_copies.rs`) clears the signing keys and the site list out of V1 to V12, so that a key is kept in one place. They have no request to delete anything, so a key is overwritten with 32 zero bytes (`BLANK_KEY`, which every reader of a key must ignore) and the list with an empty one. **That cannot be undone, and a Delta from before V13 then finds no keys.** A key is overwritten only after the current delegate has handed out the same one. State backups stay. V13 and later are not cleared.
 
 Running both is deliberate staged rollout, not an oversight; retiring the hand-rolled path is a follow-up once the walk is field-validated (see the `freenet-migrate-adoption` skill).
 

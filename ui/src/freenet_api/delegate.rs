@@ -1137,6 +1137,9 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                         super::moving::check_owned_sites();
                     }
                 }
+                // A slot that was cleared: see `old_copies`.
+                DelegateResponse::SigningKey(key) if key == super::old_copies::BLANK_KEY => {}
+                DelegateResponse::PublicKey(vk) if super::old_copies::is_blank(&vk) => {}
                 DelegateResponse::SigningKey(key_bytes) => {
                     log("Delta: received signing key from delegate");
                     // Store key in current delegate with its prefix (migrates from legacy)
@@ -1751,6 +1754,21 @@ pub fn start_delegate_secret_migration() {
             // Before the generation check: if a disconnect cut the walk short,
             // the save stays pending and the reconnect's load finishes it.
             resave_known_sites_if_saved_since(saves_before);
+
+            // Only now, so that the sweep and the walk have read the old site
+            // lists. If this is cut short, the next page load finishes it.
+            if secret_migration_generation_is_current(generation) {
+                let observed = observed_legacy_generations_mask();
+                let earlier = migration::installed_predecessors(&lineage, &report, observed);
+                let mut sites: Vec<String> = state::SITES.peek().keys().cloned().collect();
+                sites.extend(state::REMOVED_PREFIXES.peek().iter().cloned());
+                let left =
+                    super::old_copies::clear_old_copies(&channel, &successor, &earlier, &sites)
+                        .await;
+                for what in left {
+                    log(&format!("Delta: not cleared in delegate {what}"));
+                }
+            }
 
             // Only seal Completed when:
             // 1. No disconnect interrupted this generation;
@@ -3564,6 +3582,22 @@ mod known_sites_save_tests {
         let register = src.split("pub fn register_delegate()").nth(1).unwrap();
         let register = &register[..register.find("\n}\n").unwrap()];
         assert!(!register.contains("load_known_sites") && !register.contains("request_public_key"));
+    }
+
+    /// What a cleared delegate answers (see `old_copies`) is nobody's key.
+    #[test]
+    fn a_cleared_delegate_adds_no_key_and_no_owner() {
+        in_tab(|| {
+            let blank = super::super::old_copies::BLANK_KEY;
+            let owner = ed25519_dalek::SigningKey::from_bytes(&blank).verifying_key();
+            reply_from(
+                legacy_delegate_key(0),
+                DelegateResponse::SigningKey(blank.to_vec()),
+            );
+            reply_from(legacy_delegate_key(0), DelegateResponse::PublicKey(owner));
+            assert!(take_sent().is_empty());
+            assert!(OWNER_PREFIXES.read().is_empty());
+        });
     }
 
     #[test]
