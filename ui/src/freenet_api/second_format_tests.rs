@@ -1103,3 +1103,28 @@ fn importing_the_key_of_a_listed_site_keeps_its_pages() {
         assert_eq!(known.name, "Mine");
     });
 }
+
+/// Every edit reads the backup, so an answer can come while a deletion is still
+/// being signed.
+#[test]
+fn a_page_being_deleted_is_not_restored_from_the_backup() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        let mut other_tab = old_site();
+        edit_old(&mut other_tab, 7, old_page(7, "Other tab", "", 300));
+        store_old_backup(&other_tab);
+        state::delete_page(2);
+        let signing = delegate::SENT_REQUESTS.with(|sent| std::mem::take(&mut *sent.borrow_mut()));
+        delegate::backup_site(&old_prefix());
+        play_delegate();
+        let pages = site(&old_prefix()).state.pages;
+        assert!(!pages.contains_key(&2), "the deleted page came back");
+        assert!(pages.contains_key(&7));
+        assert!(old_backup().pages.contains_key(&2), "not deleted yet");
+
+        delegate::SENT_REQUESTS.with(|sent| *sent.borrow_mut() = signing);
+        play_delegate();
+        assert!(!old_backup().pages.contains_key(&2));
+        assert!(old_backup().deleted_pages.contains_key(&2));
+    });
+}

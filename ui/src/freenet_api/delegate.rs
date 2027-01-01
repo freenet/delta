@@ -2388,7 +2388,7 @@ pub fn request_site_state_backup(prefix: &str) {
 
 /// Handle a restored site state from delegate backup -- PUT it to the network.
 fn handle_restored_site_state(prefix: &str, state_bytes: &[u8]) {
-    let site_state: delta_core::SiteState = match from_reader(state_bytes) {
+    let mut backup: delta_core::SiteState = match from_reader(state_bytes) {
         Ok(s) => s,
         Err(e) => {
             log(&format!(
@@ -2398,39 +2398,57 @@ fn handle_restored_site_state(prefix: &str, state_bytes: &[u8]) {
         }
     };
 
-    let mut sites = state::SITES.write();
-    if let Some(site) = sites.get_mut(prefix) {
-        // Tombstone-aware merge (see `reconcile_into`): the backup contributes
-        // only genuinely-new data and can never resurrect a page the live
-        // state has since deleted, nor clobber a newer generation we already
-        // captured from the network — regardless of arrival order.
-        if super::operations::reconcile_into(&mut site.state, &site_state) {
-            let merged = site.state.clone();
-            log(&format!(
-                "Delta: reconciled site {prefix} from backup ({} pages)",
-                merged.pages.len()
-            ));
+    let shown = state::SITES.peek().get(prefix).map(|s| s.state.clone());
+    let Some(mut merged) = shown else {
+        return;
+    };
+    // A page that waits for a signature but is not shown is being deleted. It
+    // has no tombstone yet, so the merge would bring it back.
+    let pending = PENDING_UPDATES.peek();
+    backup.pages.retain(|id, _| {
+        merged.pages.contains_key(id) || !pending.contains_key(&(prefix.to_string(), *id))
+    });
+    drop(pending);
+
+    // Tombstone-aware merge (see `reconcile_into`): the backup contributes
+    // only genuinely-new data and can never resurrect a page the live
+    // state has since deleted, nor clobber a newer generation we already
+    // captured from the network — regardless of arrival order. Every edit
+    // reads the backup, so `SITES` is only written if there is something new.
+    if !super::operations::reconcile_into(&mut merged, &backup) {
+        return;
+    }
+    log(&format!(
+        "Delta: reconciled site {prefix} from backup ({} pages)",
+        merged.pages.len()
+    ));
+    state::SITES.with_mut(|sites| {
+        if let Some(site) = sites.get_mut(prefix) {
             site.name = merged.config.config.name.clone();
             site.owner_pubkey = merged.owner.to_bytes();
-            drop(sites);
-
-            // Persist the merged state to the current delegate so it
-            // survives future delegate WASM upgrades.
-            backup_site(prefix);
-
-            // PUT the reconciled state to the network to restore it.
-            let params = delta_core::SiteParameters {
-                prefix: prefix.to_string(),
-            };
-            super::operations::put_site(&params, &merged);
-
-            // If a migration sweep for this prefix is still in flight, this
-            // backup PUT already put `merged` on the network current key —
-            // update its baseline so the sweep's finalize doesn't fire a second,
-            // identical PUT of the same state.
-            super::operations::note_forward_put_baseline(prefix, &merged);
+            site.state = merged.clone();
         }
-    }
+    });
+
+    // Persist the merged state to the current delegate so it
+    // survives future delegate WASM upgrades.
+    backup_site(prefix);
+
+    // PUT the reconciled state to the network to restore it, without edits
+    // that are not signed yet: the contract would refuse all of it.
+    let Some(signed) = signed_backup(prefix, state_bytes, &merged) else {
+        return;
+    };
+    let params = delta_core::SiteParameters {
+        prefix: prefix.to_string(),
+    };
+    super::operations::put_site(&params, &signed);
+
+    // If a migration sweep for this prefix is still in flight, this
+    // backup PUT already put `signed` on the network current key —
+    // update its baseline so the sweep's finalize doesn't fire a second,
+    // identical PUT of the same state.
+    super::operations::note_forward_put_baseline(prefix, &signed);
 }
 
 fn log(msg: &str) {
