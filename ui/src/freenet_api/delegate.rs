@@ -1415,6 +1415,9 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                         backup_arrived(&prefix, Some(&state_bytes));
                     }
                     handle_restored_site_state(&prefix, &state_bytes);
+                    if !is_legacy {
+                        save_backup(&prefix, &state_bytes);
+                    }
                     super::moving::check_old_site(&prefix);
                 }
                 DelegateResponse::Error(e) => {
@@ -1426,7 +1429,7 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     }
                     if let (false, Some(prefix)) = (is_legacy, e.strip_prefix(ERR_NO_BACKUP)) {
                         backup_arrived(prefix, None);
-                        super::second_format::no_backup(prefix);
+                        save_backup(prefix, &[]);
                     }
                 }
             }
@@ -1494,6 +1497,7 @@ fn handle_signed_page(page_id: PageId, page: delta_core::Page) {
         page_deletions: Vec::new(),
     };
     super::operations::update_site(&contract_key, &delta);
+    backup_site(&prefix);
     super::moving::check_old_site(&prefix);
 
     // Best-effort cleanup of the correlation map. Not load-bearing for routing
@@ -1526,6 +1530,7 @@ fn handle_signed_config(signed_config: delta_core::SignedConfig) {
         page_deletions: Vec::new(),
     };
     super::operations::update_site(&contract_key, &delta);
+    backup_site(&prefix);
 
     // Best-effort cleanup of the correlation slot.
     PENDING_CONFIG.write().take();
@@ -1585,6 +1590,7 @@ fn handle_signed_deletion(deletion: delta_core::SignedPageDeletion) {
         page_deletions: vec![deletion],
     };
     super::operations::update_site(&contract_key, &delta);
+    backup_site(&prefix);
 
     PENDING_UPDATES.write().remove(&(prefix, page_id));
 }
@@ -2240,14 +2246,110 @@ fn migrate_per_prefix_signing_key(prefix: &str) {
     ));
 }
 
-/// Back up a site's state to the delegate for resilience against network drops.
-pub fn backup_site_state(prefix: &str, site_state: &delta_core::SiteState) {
-    let mut state_bytes = Vec::new();
-    if into_writer(site_state, &mut state_bytes).is_err() {
-        log("Delta: failed to serialize site state for backup");
+thread_local! {
+    /// Sites whose latest change is not known to be in the delegate's copy, and
+    /// how often that copy has been written since.
+    pub(super) static UNSAVED: std::cell::RefCell<BTreeMap<String, u8>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Two tabs that disagree could otherwise write in turn forever.
+const MAX_WRITES: u8 = 3;
+
+/// Bring the delegate's copy of a site up to date. Call it after every change,
+/// also one that the network will echo: the echo then changes nothing here.
+///
+/// The delegate's copy is read first, and [`save_backup`] merges it in before
+/// it is written: another tab, or this one before a reload, may have put edits
+/// there that nothing else has. It is then read again, until it is the same as
+/// what this tab has.
+pub fn backup_site(prefix: &str) {
+    UNSAVED.with_borrow_mut(|unsaved| unsaved.insert(prefix.into(), 0));
+    read_site_backup(prefix);
+}
+
+/// Write the delegate's copy, unless it is `stored` already. `stored` is empty
+/// if the delegate has none.
+pub(super) fn save_backup(prefix: &str, stored: &[u8]) {
+    let Some(writes) = UNSAVED.with_borrow(|unsaved| unsaved.get(prefix).copied()) else {
         return;
+    };
+    let bytes = match super::second_format::get(prefix) {
+        Some(second) => second.signed.is_some().then(|| to_cbor(&second)).flatten(),
+        None => {
+            let sites = state::SITES.read();
+            let site = sites.get(prefix);
+            site.and_then(|site| to_cbor(&signed_backup(prefix, stored, &site.state)?))
+        }
+    };
+    match bytes {
+        Some(bytes) if bytes != stored => {
+            if writes < MAX_WRITES {
+                UNSAVED.with_borrow_mut(|unsaved| unsaved.insert(prefix.into(), writes + 1));
+                store_site_backup(prefix, bytes);
+                read_site_backup(prefix);
+            }
+        }
+        _ => {
+            UNSAVED.with_borrow_mut(|unsaved| unsaved.remove(prefix));
+        }
     }
-    store_site_backup(prefix, state_bytes);
+}
+
+/// Whether the delegate's copy may lack a change that this tab has.
+pub(super) fn is_unsaved(prefix: &str) -> bool {
+    UNSAVED.with_borrow(|unsaved| unsaved.contains_key(prefix))
+}
+
+/// Go on with the backups that a lost connection interrupted.
+pub(super) fn resume_backups() {
+    let unsaved = UNSAVED.with_borrow_mut(|unsaved| {
+        unsaved.values_mut().for_each(|writes| *writes = 0);
+        unsaved.keys().cloned().collect::<Vec<_>>()
+    });
+    unsaved.iter().for_each(|prefix| read_site_backup(prefix));
+}
+
+fn to_cbor(value: &impl serde::Serialize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    into_writer(value, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The backup to store for a first-format site: what is signed in the `stored`
+/// one and in `shown`, merged. `None` if there is nothing valid to store.
+///
+/// The components show an edit before it is signed, and one page or config
+/// without a valid signature would make the whole backup useless. Until the
+/// signature is there, the backup keeps the version that it has.
+fn signed_backup(
+    prefix: &str,
+    stored: &[u8],
+    shown: &delta_core::SiteState,
+) -> Option<delta_core::SiteState> {
+    let params = delta_core::SiteParameters {
+        prefix: prefix.to_string(),
+    };
+    let signed = |mut state: delta_core::SiteState| {
+        let owner = state.owner;
+        state.pages.retain(|id, p| p.verify(*id, &owner).is_ok());
+        state
+            .deleted_pages
+            .retain(|id, d| d.page_id == *id && d.verify(&owner).is_ok());
+        params.matches_owner(&owner).then_some(state)
+    };
+    let mut shown = signed(shown.clone())?;
+    let stored = super::operations::decode_site_state(stored);
+    let stored = stored.ok().and_then(signed);
+    let mut backup = stored.unwrap_or_else(|| shown.clone());
+    if shown.config.verify(&shown.owner).is_err() {
+        shown.config = backup.config.clone();
+    }
+    if backup.config.verify(&backup.owner).is_err() {
+        backup.config = shown.config.clone();
+    }
+    super::operations::reconcile_into(&mut backup, &shown);
+    backup.verify(&params).is_ok().then_some(backup)
 }
 
 /// How the delegate says that it has no backup, followed by the site.
@@ -2294,7 +2396,7 @@ pub async fn fetch_site_backup(prefix: &str) -> Result<Option<delta_core::SiteSt
     super::second_format::tests::play_delegate();
     let bytes = super::second_format::node::answer(rx, 10).await;
     AWAITED_BACKUPS.with_borrow_mut(|awaited| awaited.retain(|(_, tx)| !tx.is_canceled()));
-    Ok(bytes?.and_then(|bytes| from_reader(bytes.as_slice()).ok()))
+    Ok(bytes?.and_then(|bytes| super::operations::decode_site_state(&bytes).ok()))
 }
 
 /// Request a site's backed-up state from the delegate.
@@ -2318,7 +2420,7 @@ pub fn request_site_state_backup(prefix: &str) {
 
 /// Handle a restored site state from delegate backup -- PUT it to the network.
 fn handle_restored_site_state(prefix: &str, state_bytes: &[u8]) {
-    let site_state: delta_core::SiteState = match from_reader(state_bytes) {
+    let mut backup = match super::operations::decode_site_state(state_bytes) {
         Ok(s) => s,
         Err(e) => {
             log(&format!(
@@ -2328,39 +2430,57 @@ fn handle_restored_site_state(prefix: &str, state_bytes: &[u8]) {
         }
     };
 
-    let mut sites = state::SITES.write();
-    if let Some(site) = sites.get_mut(prefix) {
-        // Tombstone-aware merge (see `reconcile_into`): the backup contributes
-        // only genuinely-new data and can never resurrect a page the live
-        // state has since deleted, nor clobber a newer generation we already
-        // captured from the network — regardless of arrival order.
-        if super::operations::reconcile_into(&mut site.state, &site_state) {
-            let merged = site.state.clone();
-            log(&format!(
-                "Delta: reconciled site {prefix} from backup ({} pages)",
-                merged.pages.len()
-            ));
+    let shown = state::SITES.peek().get(prefix).map(|s| s.state.clone());
+    let Some(mut merged) = shown else {
+        return;
+    };
+    // A page that waits for a signature but is not shown is being deleted. It
+    // has no tombstone yet, so the merge would bring it back.
+    let pending = PENDING_UPDATES.peek();
+    backup.pages.retain(|id, _| {
+        merged.pages.contains_key(id) || !pending.contains_key(&(prefix.to_string(), *id))
+    });
+    drop(pending);
+
+    // Tombstone-aware merge (see `reconcile_into`): the backup contributes
+    // only genuinely-new data and can never resurrect a page the live
+    // state has since deleted, nor clobber a newer generation we already
+    // captured from the network — regardless of arrival order. Every edit
+    // reads the backup, so `SITES` is only written if there is something new.
+    if !super::operations::reconcile_into(&mut merged, &backup) {
+        return;
+    }
+    log(&format!(
+        "Delta: reconciled site {prefix} from backup ({} pages)",
+        merged.pages.len()
+    ));
+    state::SITES.with_mut(|sites| {
+        if let Some(site) = sites.get_mut(prefix) {
             site.name = merged.config.config.name.clone();
             site.owner_pubkey = merged.owner.to_bytes();
-            drop(sites);
-
-            // Persist the merged state to the current delegate so it
-            // survives future delegate WASM upgrades.
-            backup_site_state(prefix, &merged);
-
-            // PUT the reconciled state to the network to restore it.
-            let params = delta_core::SiteParameters {
-                prefix: prefix.to_string(),
-            };
-            super::operations::put_site(&params, &merged);
-
-            // If a migration sweep for this prefix is still in flight, this
-            // backup PUT already put `merged` on the network current key —
-            // update its baseline so the sweep's finalize doesn't fire a second,
-            // identical PUT of the same state.
-            super::operations::note_forward_put_baseline(prefix, &merged);
+            site.state = merged.clone();
         }
-    }
+    });
+
+    // Persist the merged state to the current delegate so it
+    // survives future delegate WASM upgrades.
+    backup_site(prefix);
+
+    // PUT the reconciled state to the network to restore it, without edits
+    // that are not signed yet: the contract would refuse all of it.
+    let Some(signed) = signed_backup(prefix, state_bytes, &merged) else {
+        return;
+    };
+    let params = delta_core::SiteParameters {
+        prefix: prefix.to_string(),
+    };
+    super::operations::put_site(&params, &signed);
+
+    // If a migration sweep for this prefix is still in flight, this
+    // backup PUT already put `signed` on the network current key —
+    // update its baseline so the sweep's finalize doesn't fire a second,
+    // identical PUT of the same state.
+    super::operations::note_forward_put_baseline(prefix, &signed);
 }
 
 fn log(msg: &str) {
