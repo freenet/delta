@@ -413,7 +413,7 @@ fn is_uncounted_page(
     // The signature covers the order unless it is still valid with another one.
     let mut reordered = page.clone();
     reordered.order ^= 1;
-    reordered.verify(id, owner).is_ok()
+    page.verify(id, owner).is_ok() && reordered.verify(id, owner).is_ok()
 }
 
 /// Process a full site state received from GET or full state update.
@@ -1909,7 +1909,8 @@ mod tests {
         assert!(updated.pages.keys().eq(&kept));
     }
 
-    /// A state read in any other way would bring the left-out pages back.
+    /// A state read in any other way would bring the left-out pages back. Other
+    /// files read no first-format states; one that starts to belongs in here.
     #[test]
     fn first_format_states_are_read_only_by_decode_site_state() {
         for (file, src, reads) in [
@@ -1921,7 +1922,8 @@ mod tests {
                 code.matches("from_reader(").count() + code.matches("from_reader::<").count();
             assert_eq!(
                 found, reads,
-                "{file}: use decode_site_state for a site's state"
+                "{file}: read a site's state with decode_site_state; for anything else, \
+                 correct the count"
             );
         }
     }

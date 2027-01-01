@@ -817,6 +817,27 @@ fn a_site_that_deleted_page_0_moves_without_a_pointer() {
 }
 
 #[test]
+fn a_new_page_never_gets_the_number_of_one_that_is_being_deleted() {
+    for counter in [3, state::MAX_COUNTED_PAGE_ID + 1] {
+        in_tab(|| {
+            let mut old = old_site();
+            old.pages.retain(|id, _| *id <= 2);
+            assert!(old.pages.contains_key(&2));
+            old.deleted_pages.clear();
+            old.next_page_id = counter;
+            open(old, SiteRole::Owner);
+            state::delete_page(2);
+            // The delegate has not signed the deletion yet.
+            assert_eq!(state::add_page("Third".into()), Some(3));
+            play_delegate();
+            let old = site(&old_prefix()).state;
+            assert!(old.deleted_pages.contains_key(&2));
+            assert_eq!(old.pages[&3].title, "Third");
+        });
+    }
+}
+
+#[test]
 fn a_new_site_can_be_created_edited_and_loaded_again() {
     let prefix = in_tab(|| {
         state::create_new_site("Fresh".into());
