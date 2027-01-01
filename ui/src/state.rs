@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use ed25519_dalek::Signature;
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // Known site entry
@@ -544,8 +544,9 @@ pub fn add_page(title: String) -> Option<PageId> {
     let sites = SITES.read();
     let site = sites.get(&prefix)?;
 
-    // Allocate an id strictly greater than every id ever used on this site —
-    // live pages AND tombstoned (deleted) pages — not just `next_page_id`.
+    // Allocate an id that was never used on this site: not by a live page,
+    // a tombstoned (deleted) page or a change that the delegate is still
+    // signing. `next_page_id` alone does not tell.
     // A tombstone-aware `delta-core::merge` can advance the live set without
     // advancing `next_page_id` (merge only bumps the counter when it INSERTS
     // a live page), so a stale `next_page_id` may point at/below a tombstoned
@@ -557,7 +558,11 @@ pub fn add_page(title: String) -> Option<PageId> {
             let id = moving::next_page_id(&prefix);
             id.map_err(notify).ok()?
         }
-        None => next_free_page_id(&site.state),
+        None => {
+            let signing = crate::freenet_api::delegate::PENDING_UPDATES.read();
+            let signing = signing.keys().filter(|(site, _)| *site == prefix);
+            next_free_page_id(&site.state, &signing.map(|(_, id)| *id).collect())
+        }
     };
     let now = now_secs();
     let contract_key = site.contract_key;
@@ -594,7 +599,7 @@ pub fn add_page(title: String) -> Option<PageId> {
                     order: next_order,
                 };
                 site.state.pages.insert(id, page);
-                site.state.next_page_id = id + 1;
+                site.state.next_page_id = site.state.next_page_id.max(id + 1);
             }
         } else {
             // Example data / offline — unsigned placeholder
@@ -608,7 +613,7 @@ pub fn add_page(title: String) -> Option<PageId> {
                     order: next_order,
                 };
                 site.state.pages.insert(id, page);
-                site.state.next_page_id = id + 1;
+                site.state.next_page_id = site.state.next_page_id.max(id + 1);
             }
         }
         Some(id)
@@ -939,21 +944,34 @@ fn monotonic_updated_at(now: u64, existing: Option<u64>) -> u64 {
 /// `10, 20, 30, ...` and a fresh page slotted in at `40`).
 const ORDER_STEP: u32 = 10;
 
-/// The next free page id: strictly greater than `next_page_id` AND every
-/// live and TOMBSTONED page id. A tombstone-aware merge can advance the live
-/// or deleted set without advancing `next_page_id`, so `next_page_id` alone
+/// The highest page number that counts when a first-format site numbers a new
+/// page. Far more than any site has pages.
+pub(crate) const MAX_COUNTED_PAGE_ID: PageId = 1_000_000;
+
+/// The next free page id: above every id that counts, which are those of live
+/// and TOMBSTONED pages, those in `signing` and all below `next_page_id`. A
+/// tombstone-aware merge can advance the live or deleted set without advancing
+/// `next_page_id`, so `next_page_id` alone
 /// is not a safe allocator — reusing a tombstoned id makes the delegate's
 /// signed page get dropped by the `deleted_pages` guard, silently losing the
-/// new page. Pure so the allocation rule is unit-testable.
-fn next_free_page_id(state: &SiteState) -> PageId {
-    let highest_used = state
-        .pages
-        .keys()
+/// new page. Numbers above [`MAX_COUNTED_PAGE_ID`] do not count, so a single
+/// one of them cannot raise the numbers of all later pages; they are only never
+/// given out twice. `signing` holds the pages that wait for a signature: one
+/// that is being deleted is in neither set until its tombstone is signed. Pure
+/// so the allocation rule is unit-testable.
+fn next_free_page_id(state: &SiteState, signing: &BTreeSet<PageId>) -> PageId {
+    let used = |id: &PageId| {
+        state.pages.contains_key(id) || state.deleted_pages.contains_key(id) || signing.contains(id)
+    };
+    let next = (state.pages.keys())
         .chain(state.deleted_pages.keys())
-        .copied()
-        .max();
-    let used_ceiling = highest_used.map(|h| h.saturating_add(1)).unwrap_or(0);
-    state.next_page_id.max(used_ceiling)
+        .chain(signing)
+        .map(|id| id.saturating_add(1))
+        .chain([state.next_page_id])
+        .filter(|next| *next <= MAX_COUNTED_PAGE_ID)
+        .max()
+        .unwrap_or(1);
+    (next..).find(|id| !used(id)).unwrap_or(PageId::MAX)
 }
 
 /// Pick an `order` value for a freshly-created page. The new page
@@ -1101,10 +1119,10 @@ fn update_hash(hash: &str) {
 mod tests {
     use super::{
         compute_swap_orders, is_site_prefix_shape, monotonic_updated_at, next_create_order,
-        next_free_page_id, parse_hash_route, plan_swap,
+        next_free_page_id, parse_hash_route, plan_swap, MAX_COUNTED_PAGE_ID,
     };
     use delta_core::PageId;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn next_free_page_id_skips_tombstoned_ids() {
@@ -1128,7 +1146,7 @@ mod tests {
         // ...but a merge left the counter stale, pointing at a tombstoned id.
         state.next_page_id = 2;
 
-        let id = next_free_page_id(&state);
+        let id = next_free_page_id(&state, &BTreeSet::new());
         assert_eq!(
             id, 4,
             "must allocate strictly above the highest tombstoned id"
@@ -1151,7 +1169,43 @@ mod tests {
         let home = delta_core::Page::new(1, "Home".into(), "c".into(), 100, &owner);
         state.upsert_page(1, home, &owner.verifying_key()).unwrap();
         // upsert_page advanced next_page_id to 2; no tombstones.
-        assert_eq!(next_free_page_id(&state), 2);
+        assert_eq!(next_free_page_id(&state, &BTreeSet::new()), 2);
+    }
+
+    #[test]
+    fn next_free_page_id_ignores_very_high_numbers() {
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let mut state = delta_core::SiteState::new(delta_core::SiteConfig::default(), &owner);
+        let add = |state: &mut delta_core::SiteState, id| {
+            let page = delta_core::Page::new(id, "t".into(), "c".into(), 100, &owner);
+            state.upsert_page(id, page, &owner.verifying_key()).unwrap();
+        };
+        add(&mut state, 1);
+        add(&mut state, 20_000_000);
+        assert_eq!(state.next_page_id, 20_000_001);
+        assert_eq!(next_free_page_id(&state, &BTreeSet::new()), 2);
+
+        // A deleted page with such a number does not count either.
+        state.pages.remove(&20_000_000);
+        let deletion = delta_core::SignedPageDeletion::new(20_000_000, 200, &owner);
+        state.deleted_pages.insert(20_000_000, deletion);
+        assert_eq!(next_free_page_id(&state, &BTreeSet::new()), 2);
+
+        // At the limit, numbers in use are still never given out again.
+        add(&mut state, MAX_COUNTED_PAGE_ID - 1);
+        add(&mut state, MAX_COUNTED_PAGE_ID);
+        assert_eq!(
+            next_free_page_id(&state, &BTreeSet::new()),
+            MAX_COUNTED_PAGE_ID + 1
+        );
+        let deletion = delta_core::SignedPageDeletion::new(MAX_COUNTED_PAGE_ID + 1, 200, &owner);
+        state.deleted_pages.insert(deletion.page_id, deletion);
+        assert_eq!(
+            next_free_page_id(&state, &BTreeSet::new()),
+            MAX_COUNTED_PAGE_ID + 2
+        );
+        let signing = BTreeSet::from([MAX_COUNTED_PAGE_ID + 2]);
+        assert_eq!(next_free_page_id(&state, &signing), MAX_COUNTED_PAGE_ID + 3);
     }
 
     #[test]
