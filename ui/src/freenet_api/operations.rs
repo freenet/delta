@@ -469,9 +469,7 @@ fn handle_site_state(key: ContractKey, state_bytes: &[u8]) -> bool {
     }
 
     // Back up state to delegate for resilience
-    if let Some(site) = state::SITES.read().get(&prefix) {
-        super::delegate::backup_site_state(&prefix, &site.state);
-    }
+    super::delegate::backup_site(&prefix);
     super::moving::check_old_site(&prefix);
 
     // If this is the currently selected site, re-select to pick up
@@ -583,7 +581,7 @@ fn handle_site_delta(key: ContractKey, delta_bytes: &[u8]) {
             Ok(name) => {
                 if site.state != before {
                     site.name = name;
-                    super::delegate::backup_site_state(&prefix, &site.state);
+                    super::delegate::backup_site(&prefix);
                 }
             }
             Err(e) => {

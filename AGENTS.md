@@ -65,7 +65,7 @@ Autocomplete inserts `[[id]]` format.
 
 - **Signing keys**: `delta:signing_key:{prefix}` - the 32-byte secret of each site, of either format (legacy: `delta:signing_key`)
 - **Known sites**: `delta:known_sites` - list of sites with prefix, name, role, contract key
-- **Site state backups**: `delta:site_state:{prefix}` - full state backup for network resilience (for the second format, a serialized `Second`, which is merged with the stored copy before each write, like the site list)
+- **Site state backups**: `delta:site_state:{prefix}` - full state backup for network resilience (for the second format, a serialized `Second`). Call `backup_site(prefix)` after every change to a site. It merges with the stored copy before each write, like the site list, and keeps unsigned edits of a first-format site out
 
 The messages in `delta_core::DelegateRequest` are frozen, because old delegates must understand them. The second format's messages are a separate type, `SiteRequest` in `delegates/protocol`, and they carry a request id.
 

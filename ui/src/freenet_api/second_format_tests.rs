@@ -171,6 +171,11 @@ pub fn play_delegate() {
                         v1::Page::new_with_order(page_id, title, content, updated_at, order, &key);
                     DelegateResponse::SignedPage { page_id, page }
                 }
+                DelegateRequest::SignConfig { config, prefix } => {
+                    let secret = KEYS.with_borrow(|keys| keys[&prefix.unwrap()]);
+                    let key = SigningKey::from_bytes(&secret);
+                    DelegateResponse::SignedConfig(v1::SignedConfig::new(config, &key))
+                }
                 DelegateRequest::SignPageDeletion {
                     page_id,
                     deleted_at,
@@ -199,7 +204,7 @@ pub fn play_delegate() {
 /// stays.
 fn in_tab<T>(test: impl FnOnce() -> T) -> T {
     delegate::SENT_REQUESTS.with(|sent| sent.borrow_mut().clear());
-    UNSAVED.take();
+    delegate::UNSAVED.take();
     FLUSHING.take();
     moving::forget_tab();
     let mut dom = VirtualDom::new(|| rsx! {});
@@ -977,5 +982,149 @@ fn links_to_sites_that_moved_are_updated_on_request() {
         let stored = on_net(&address(&linking).unwrap()).unwrap();
         assert_eq!(text(&stored, 1), format!("[a](#{new}/2/two)"));
         assert!(pages_with_old_links(&site(&linking)).is_empty());
+    });
+}
+
+/// The delegate's copy of the old site, which must be valid.
+fn old_backup() -> v1::SiteState {
+    let bytes = BACKUPS.with_borrow(|b| b.get(&old_prefix()).cloned());
+    let copy: v1::SiteState = from_reader(bytes.expect("no backup").as_slice()).unwrap();
+    let params = v1::SiteParameters::from_owner(&copy.owner);
+    copy.verify(&params).expect("the backup is not valid");
+    copy
+}
+
+fn store_old_backup(copy: &v1::SiteState) {
+    let mut bytes = vec![];
+    ciborium::ser::into_writer(copy, &mut bytes).unwrap();
+    BACKUPS.with_borrow_mut(|b| b.insert(old_prefix(), bytes));
+}
+
+#[test]
+fn every_edit_of_an_old_site_is_backed_up() {
+    let edits: [(&str, fn()); 4] = [
+        ("a changed page", || state::rename_page(1, "Edited".into())),
+        ("a new page", || {
+            state::add_page("New".into()).unwrap();
+        }),
+        ("a deleted page", || state::delete_page(2)),
+        ("a new name", || {
+            state::rename_site(&old_prefix(), "Renamed".into())
+        }),
+    ];
+    for (what, edit) in edits {
+        BACKUPS.with_borrow_mut(BTreeMap::clear);
+        in_tab(|| {
+            open(old_site(), SiteRole::Owner);
+            edit();
+            play_delegate();
+            let backup = BACKUPS.with_borrow(|b| b.contains_key(&old_prefix()));
+            assert!(backup, "{what} is not backed up");
+            assert_ne!(old_backup(), old_site(), "{what}");
+            assert_eq!(old_backup(), site(&old_prefix()).state, "{what}");
+        });
+    }
+}
+
+/// An edit is shown before it is signed. A copy with such a page or config is
+/// refused as a whole when it is restored.
+#[test]
+fn a_backup_has_the_last_signed_version_of_an_unsigned_edit() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        state::rename_page(1, "Signed".into());
+        play_delegate();
+        state::SITES.with_mut(|sites| {
+            let shown = &mut sites.get_mut(&old_prefix()).unwrap().state;
+            shown.config.config.name = "Unsigned".into();
+            shown.config.config.version += 1;
+            let page = shown.pages.get_mut(&1).unwrap();
+            page.title = "Unsigned".into();
+            page.updated_at += 1;
+        });
+        state::rename_page(2, "Also signed".into());
+        play_delegate();
+        let backup = old_backup();
+        assert_eq!(backup.config.config.name, "Mine");
+        assert_eq!(backup.pages[&1].title, "Signed");
+        assert_eq!(backup.pages[&2].title, "Also signed");
+    });
+}
+
+#[test]
+fn a_backup_that_is_not_valid_is_repaired() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        let mut broken = old_site();
+        edit_old(&mut broken, 7, old_page(7, "Only here", "", 100));
+        broken.pages.get_mut(&1).unwrap().updated_at = u64::MAX;
+        broken.config.config.version += 1;
+        store_old_backup(&broken);
+        state::rename_page(2, "Edited".into());
+        play_delegate();
+        let backup = old_backup();
+        assert_eq!(backup.pages[&1], old_site().pages[&1]);
+        assert_eq!(backup.pages[&2].title, "Edited");
+        assert_eq!(backup.pages[&7].title, "Only here");
+    });
+}
+
+#[test]
+fn a_backup_keeps_edits_that_this_tab_has_not_seen() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        let mut other_tab = old_site();
+        edit_old(&mut other_tab, 1, old_page(1, "Other tab", "", 300));
+        store_old_backup(&other_tab);
+        state::rename_page(2, "This tab".into());
+        play_delegate();
+        assert_eq!(old_backup().pages[&1].title, "Other tab");
+        assert_eq!(old_backup().pages[&2].title, "This tab");
+        assert_eq!(site(&old_prefix()).state, old_backup());
+    });
+}
+
+#[test]
+fn importing_the_key_of_a_listed_site_keeps_its_pages() {
+    in_tab(|| {
+        let mut edited = old_site();
+        edit_old(&mut edited, 1, old_page(1, "Not on the network", "", 300));
+        open(edited.clone(), SiteRole::Visitor);
+        let export = v1::SiteKeyExport {
+            prefix: old_prefix(),
+            name: "Older name".into(),
+            signing_key: SECRET.to_vec(),
+            owner_pubkey: old_key().verifying_key().to_bytes().to_vec(),
+        };
+        state::import_site_key(export.to_armored()).unwrap();
+        let known = site(&old_prefix());
+        assert_eq!(known.role, SiteRole::Owner);
+        assert_eq!(known.state, edited);
+        assert_eq!(known.name, "Mine");
+    });
+}
+
+/// Every edit reads the backup, so an answer can come while a deletion is still
+/// being signed.
+#[test]
+fn a_page_being_deleted_is_not_restored_from_the_backup() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        let mut other_tab = old_site();
+        edit_old(&mut other_tab, 7, old_page(7, "Other tab", "", 300));
+        store_old_backup(&other_tab);
+        state::delete_page(2);
+        let signing = delegate::SENT_REQUESTS.with(|sent| std::mem::take(&mut *sent.borrow_mut()));
+        delegate::backup_site(&old_prefix());
+        play_delegate();
+        let pages = site(&old_prefix()).state.pages;
+        assert!(!pages.contains_key(&2), "the deleted page came back");
+        assert!(pages.contains_key(&7));
+        assert!(old_backup().pages.contains_key(&2), "not deleted yet");
+
+        delegate::SENT_REQUESTS.with(|sent| *sent.borrow_mut() = signing);
+        play_delegate();
+        assert!(!old_backup().pages.contains_key(&2));
+        assert!(old_backup().deleted_pages.contains_key(&2));
     });
 }
