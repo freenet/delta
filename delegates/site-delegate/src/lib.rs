@@ -611,8 +611,8 @@ mod tests {
             request_id: 1,
             action,
         });
-        let first = requests.iter().map(|r| bytes(r));
-        first.chain(second.iter().map(|r| bytes(r))).collect()
+        let first = requests.iter().map(bytes);
+        first.chain(second.iter().map(bytes)).collect()
     }
 
     #[test]
