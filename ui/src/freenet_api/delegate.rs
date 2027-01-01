@@ -2263,7 +2263,7 @@ pub async fn fetch_site_backup(prefix: &str) -> Result<Option<delta_core::SiteSt
     super::second_format::tests::play_delegate();
     let bytes = super::second_format::node::answer(rx, 10).await;
     AWAITED_BACKUPS.with_borrow_mut(|awaited| awaited.retain(|(_, tx)| !tx.is_canceled()));
-    Ok(bytes?.and_then(|bytes| from_reader(bytes.as_slice()).ok()))
+    Ok(bytes?.and_then(|bytes| super::operations::decode_site_state(&bytes).ok()))
 }
 
 /// Request a site's backed-up state from the delegate.
@@ -2287,7 +2287,7 @@ pub fn request_site_state_backup(prefix: &str) {
 
 /// Handle a restored site state from delegate backup -- PUT it to the network.
 fn handle_restored_site_state(prefix: &str, state_bytes: &[u8]) {
-    let site_state: delta_core::SiteState = match from_reader(state_bytes) {
+    let site_state = match super::operations::decode_site_state(state_bytes) {
         Ok(s) => s,
         Err(e) => {
             log(&format!(

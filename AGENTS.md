@@ -51,6 +51,8 @@ Page signatures use v2 format (`delta:page:v2:`) which covers: page_id, title, c
 2. `add_page` MUST assign `order = max(existing) + ORDER_STEP` via `next_create_order`, never `0` — issuing `0` re-poisons a migrated site.
 3. `plan_swap` derives `pages_to_sign` from the diff between current and new orders; unit tests catch a regression that re-narrows the sign set.
 
+**Read a first-format state only with `decode_site_state`** (`ui/src/freenet_api/operations.rs`), and a delta only with `apply_delta_to_site_state`. Both leave out pages whose number Delta did not give out (above `MAX_COUNTED_PAGE_ID`, signed without their order), so every copy agrees. `next_free_page_id` does not count such high numbers either.
+
 **Delegate-response routing MUST use signature verification, not `CURRENT_SITE`.** `handle_signed_page` / `handle_signed_deletion` / `handle_signed_config` in `ui/src/freenet_api/delegate.rs` look up the owning site by checking the signature against every known owner's pubkey (`find_owner_for_signed_*`). Keying by `(CURRENT_SITE, page_id)` instead drops concurrent UPDATEs for the same page and misroutes a signed page during a mid-flight site switch.
 
 ### Page Links

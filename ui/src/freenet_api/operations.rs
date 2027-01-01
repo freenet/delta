@@ -184,7 +184,7 @@ fn handle_contract_response(response: ContractResponse) {
             if let Some(prefix) = prefix_for_key.as_deref() {
                 request_backup_once(prefix);
                 if !state_bytes.is_empty() {
-                    if let Ok(current_state) = from_reader::<SiteState, _>(state_bytes.as_slice()) {
+                    if let Ok(current_state) = decode_site_state(&state_bytes) {
                         record_sweep_current_key_state(prefix, current_state);
                     }
                 }
@@ -388,6 +388,34 @@ pub(crate) fn reconcile_into(existing: &mut SiteState, incoming: &SiteState) -> 
     *existing != before
 }
 
+/// Read a stored or received first-format site. Every such state must come in
+/// through here, and every delta through [`apply_delta_to_site_state`], so that
+/// all copies leave out the same pages (see [`is_uncounted_page`]).
+pub(crate) fn decode_site_state(bytes: &[u8]) -> Result<SiteState, String> {
+    let mut site: SiteState = from_reader(bytes).map_err(|e| e.to_string())?;
+    let owner = site.owner;
+    site.pages
+        .retain(|&id, page| !is_uncounted_page(id, page, &owner));
+    Ok(site)
+}
+
+/// Whether a page has a number that Delta did not give out. Pages signed
+/// without their order are older than any site with numbers this high, so the
+/// two do not go together, and the UI neither shows nor stores such a page.
+fn is_uncounted_page(
+    id: delta_core::PageId,
+    page: &delta_core::Page,
+    owner: &ed25519_dalek::VerifyingKey,
+) -> bool {
+    if id <= state::MAX_COUNTED_PAGE_ID {
+        return false;
+    }
+    // The signature covers the order unless it is still valid with another one.
+    let mut reordered = page.clone();
+    reordered.order ^= 1;
+    reordered.verify(id, owner).is_ok()
+}
+
 /// Process a full site state received from GET or full state update.
 ///
 /// Returns `true` iff local state actually changed (new pages, a newer
@@ -399,7 +427,7 @@ fn handle_site_state(key: ContractKey, state_bytes: &[u8]) -> bool {
         return false;
     }
 
-    let site_state: SiteState = match from_reader(state_bytes) {
+    let site_state = match decode_site_state(state_bytes) {
         Ok(s) => s,
         Err(e) => {
             log(&format!("Delta: failed to deserialize site state: {e}"));
@@ -545,7 +573,11 @@ fn apply_delta_to_site_state(
 ) -> Result<String, String> {
     let mut next = site_state.clone();
     let params = delta_core::SiteParameters::from_owner(&next.owner);
-    next.apply_delta(delta, &params)?;
+    let mut delta = delta.clone();
+    delta
+        .page_updates
+        .retain(|&id, page| !is_uncounted_page(id, page, &next.owner));
+    next.apply_delta(&delta, &params)?;
     let name = next.config.config.name.clone();
     *site_state = next;
     Ok(name)
@@ -837,7 +869,7 @@ impl ProbeStateOps for DeltaProbeOps {
         if bytes.is_empty() {
             return None;
         }
-        from_reader(bytes).ok()
+        decode_site_state(bytes).ok()
     }
 
     /// Mirrors `reconcile_into`'s `incoming == SiteState::default()` miss: the
@@ -1826,6 +1858,72 @@ mod tests {
             site_state.deleted_pages.contains_key(&1),
             "the tombstone must be recorded so a later merge/reconcile doesn't resurrect the page"
         );
+    }
+
+    /// A page signed the way Delta did before the order was signed too.
+    fn page_without_signed_order(
+        id: delta_core::PageId,
+        owner: &ed25519_dalek::SigningKey,
+    ) -> delta_core::Page {
+        use ed25519_dalek::Signer;
+        let mut page = delta_core::Page::new(id, "t".into(), "c".into(), 5_000, owner);
+        let mut signed = b"delta:page:".to_vec();
+        signed.extend(id.to_le_bytes());
+        signed.extend(b"tc");
+        signed.extend(5_000u64.to_le_bytes());
+        page.signature = owner.sign(&signed);
+        page.verify(id, &owner.verifying_key()).unwrap();
+        page
+    }
+
+    #[test]
+    fn uncounted_pages_are_left_out_of_states_and_deltas() {
+        const LIMIT: delta_core::PageId = state::MAX_COUNTED_PAGE_ID;
+        let owner = key(1);
+        let high_signed = LIMIT + 2;
+        let plain = signed_state(&owner, &[(1, "home", 1_000), (high_signed, "mine", 1_000)]);
+        let old_pages = [2, LIMIT, LIMIT + 1, 20_000_000];
+        let kept = [1, 2, LIMIT, high_signed];
+
+        let mut received = plain.clone();
+        let mut page_updates = BTreeMap::new();
+        for id in old_pages {
+            let page = page_without_signed_order(id, &owner);
+            page_updates.insert(id, page.clone());
+            received
+                .upsert_page(id, page, &owner.verifying_key())
+                .unwrap();
+        }
+        let decoded = decode_site_state(&cbor(&received)).unwrap();
+        assert!(decoded.pages.keys().eq(&kept));
+        let driver = DeltaProbeOps.decode(&cbor(&received)).unwrap();
+        assert_eq!(driver, decoded);
+
+        let delta = delta_core::SiteStateDelta {
+            config: None,
+            page_updates,
+            page_deletions: Vec::new(),
+        };
+        let mut updated = plain;
+        apply_delta_to_site_state(&mut updated, &delta).unwrap();
+        assert!(updated.pages.keys().eq(&kept));
+    }
+
+    /// A state read in any other way would bring the left-out pages back.
+    #[test]
+    fn first_format_states_are_read_only_by_decode_site_state() {
+        for (file, src, reads) in [
+            ("operations.rs", include_str!("operations.rs"), 2),
+            ("delegate.rs", include_str!("delegate.rs"), 2),
+        ] {
+            let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let found =
+                code.matches("from_reader(").count() + code.matches("from_reader::<").count();
+            assert_eq!(
+                found, reads,
+                "{file}: use decode_site_state for a site's state"
+            );
+        }
     }
 
     /// Review follow-up: the two tests above exercise `apply_delta_to_site_state`
