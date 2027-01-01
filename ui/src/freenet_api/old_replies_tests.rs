@@ -68,6 +68,13 @@ fn only_signed_pages_and_deletions_are_taken() {
 }
 
 #[test]
+fn the_next_page_number_stays_near_the_signed_ones() {
+    let mut state = copy();
+    state.next_page_id = u64::MAX;
+    assert_eq!(take(&state).unwrap().next_page_id, 1003);
+}
+
+#[test]
 fn a_copy_without_its_owners_signature_is_not_taken() {
     let mut renamed = copy();
     renamed.config.config.name = "Other".into();
@@ -85,7 +92,7 @@ fn later_generations_are_taken_as_they_are() {
 }
 
 #[test]
-fn a_recorded_move_is_not_taken_from_a_list() {
+fn no_contract_and_no_move_is_taken_from_a_list() {
     let new = second_format::site_of_secret(&[1; 32]).unwrap();
     let record = |prefix: &str, key: &str| KnownSiteRecord {
         prefix: prefix.into(),
@@ -104,6 +111,7 @@ fn a_recorded_move_is_not_taken_from_a_list() {
     };
     assert_eq!(list.len(), 3);
     assert!(list[0].is_owner && list[0].contract_key_b58.is_none());
-    assert_eq!(list[1].contract_key_b58.as_deref(), Some("contract"));
+    assert!(list[1].is_owner && list[1].contract_key_b58.is_none());
+    assert_eq!(list[1].name, "Name");
     assert!(list[2].is_tombstone());
 }

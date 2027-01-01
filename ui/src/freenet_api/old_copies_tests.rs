@@ -141,7 +141,7 @@ impl Node {
         let installed: Vec<_> = self.delegates.borrow().keys().copied().collect();
         let earlier: Vec<_> = installed.into_iter().filter(|g| *g != NOW).collect();
         let earlier: Vec<_> = earlier.into_iter().map(entry).collect();
-        block_on(clear_old_copies(self, &key_of(NOW), &earlier, &[]))
+        block_on(clear_old_copies(self, &key_of(NOW), &earlier, None, &[]))
     }
 
     fn of(&self, generation: u32) -> Delegate {
@@ -343,10 +343,67 @@ fn a_key_of_a_site_that_its_list_lacks_is_cleared_too() {
             &node,
             &key_of(NOW),
             &[entry(generation)],
+            None,
             &page,
         ));
         assert!(node.of(generation).keys().is_empty(), "{generation}");
     }
+}
+
+/// V12 took over the keys of V5 and V10, but not their sites.
+#[test]
+fn a_key_whose_site_only_an_older_list_or_slot_names_is_cleared_too() {
+    let fresh = || {
+        let single = Delegate {
+            single: Some(seed(3)),
+            ..Default::default()
+        };
+        let mut last = with_sites(&[1, 2, 3]);
+        last.sites.truncate(1);
+        let now = with_sites(&[1]);
+        Node::with([(4, single), (9, with_sites(&[2])), (11, last), (NOW, now)])
+    };
+    let earlier = [4, 9, 11].map(entry);
+    // As the walk does it, which is through with the newest first.
+    let clear = |node: &Node| {
+        for only in [Some(11), Some(9), Some(4), None] {
+            block_on(clear_old_copies(node, &key_of(NOW), &earlier, only, &[]));
+        }
+    };
+    let whole = fresh();
+    clear(&whole);
+    for answers in 0..=whole.asked.get() {
+        let node = fresh();
+        node.answers.set(Some(answers));
+        clear(&node);
+        node.answers.set(None);
+        clear(&node);
+        for generation in [4, 9, 11] {
+            let keys = node.of(generation).keys();
+            assert!(keys.is_empty(), "V{} after {answers}", generation + 1);
+        }
+        assert_eq!(node.of(NOW).keys(), (1..=3).map(seed).collect());
+    }
+}
+
+#[test]
+fn a_list_that_an_open_tab_changes_is_not_replaced() {
+    let node = Node::with([(11, with_sites(&[1, 2])), (NOW, with_sites(&[1, 2]))]);
+    let channel = Before(&node, |node: &Node, _: &_, _: &_| {
+        if node.asked.get() == 1 {
+            let mut delegates = node.delegates.borrow_mut();
+            let removed = KnownSiteRecord::tombstone(prefix_of_seed(2));
+            delegates.get_mut(&11).unwrap().sites[1] = removed;
+        }
+    });
+    block_on(clear_old_copies(
+        &channel,
+        &key_of(NOW),
+        &[entry(11)],
+        None,
+        &[],
+    ));
+    assert!(node.of(11).sites[1].is_tombstone());
 }
 
 /// Passes requests on, after `before` has seen them.
@@ -382,7 +439,13 @@ fn a_site_that_an_open_tab_adds_to_an_earlier_delegate_is_not_forgotten() {
                 old.sites.push(site(&prefix_of_seed(3), "s"));
             }
         });
-        block_on(clear_old_copies(&channel, &key_of(NOW), &[entry(11)], &[]));
+        block_on(clear_old_copies(
+            &channel,
+            &key_of(NOW),
+            &[entry(11)],
+            None,
+            &[],
+        ));
         // One round trip is left open, as in `save_known_sites`.
         let listed = node
             .of(11)
@@ -423,6 +486,7 @@ fn a_reply_about_the_old_address_does_not_stand_for_the_new_one() {
         &channel,
         &key_of(NOW),
         &[entry(11)],
+        None,
         &sites,
     ));
     assert!(node.of(11).keys().is_empty());
@@ -466,7 +530,13 @@ fn a_mixed_up_reply_never_clears_a_key_that_was_not_seen() {
             for other in 1..=4 {
                 let node = Node::with([(11, old.clone()), (NOW, now.clone())]);
                 let channel = MixedUp(&node, step, other);
-                block_on(clear_old_copies(&channel, &key_of(NOW), &[entry(11)], &[]));
+                block_on(clear_old_copies(
+                    &channel,
+                    &key_of(NOW),
+                    &[entry(11)],
+                    None,
+                    &[],
+                ));
                 let mut held = node.of(11).keys();
                 held.extend(node.of(NOW).keys());
                 assert_eq!(held, (1..=4).map(seed).collect(), "{step} {other}");
@@ -532,7 +602,13 @@ fn a_delegate_is_cleared_as_soon_as_the_walk_is_through_with_it() {
 #[test]
 fn later_generations_keep_what_they_hold() {
     let node = Node::with([(12, with_sites(&[1])), (13, with_sites(&[1]))]);
-    block_on(clear_old_copies(&node, &key_of(13), &[entry(12)], &[]));
+    block_on(clear_old_copies(
+        &node,
+        &key_of(13),
+        &[entry(12)],
+        None,
+        &[],
+    ));
     assert_eq!(node.asked.get(), 0);
     // The last one that is cleared is the one before the delegate knew Delta's
     // addresses.

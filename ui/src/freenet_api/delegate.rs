@@ -1742,12 +1742,19 @@ pub fn start_delegate_secret_migration() {
 
         wasm_bindgen_futures::spawn_local(async move {
             let channel = migration::wasm_transport::WasmChannel::new(generation);
+            let on_this_node = || {
+                let observed = observed_legacy_generations_mask();
+                let answered = |e: &&freenet_migrate::DelegateLineageEntry| {
+                    observed & 1u64.checked_shl(e.generation).unwrap_or(0) != 0
+                };
+                lineage.iter().filter(answered).cloned().collect::<Vec<_>>()
+            };
             let mut markers = migration::TellDone {
                 markers: migration::wasm_transport::BrowserMarkers,
                 done: |done: &DelegateKey| {
-                    let is_done = |e: &&_| legacy_entry_is(e, done);
-                    let earlier = lineage.iter().filter(is_done).cloned().collect();
-                    wasm_bindgen_futures::spawn_local(clear_old_copies(generation, earlier));
+                    let only = legacy_generation_of(done).map(|g| g as u32);
+                    let clear = clear_old_copies(generation, on_this_node(), only);
+                    wasm_bindgen_futures::spawn_local(clear);
                 },
             };
             let report = migration::run_delegate_migration(
@@ -1764,13 +1771,8 @@ pub fn start_delegate_secret_migration() {
             resave_known_sites_if_saved_since(saves_before);
 
             // Again for every one that the node has, because the walk may have
-            // failed on some. Clearing what is cleared only looks at it.
-            let observed = observed_legacy_generations_mask();
-            let answered = |e: &&freenet_migrate::DelegateLineageEntry| {
-                observed & 1u64.checked_shl(e.generation).unwrap_or(0) != 0
-            };
-            let earlier = lineage.iter().filter(answered).cloned().collect();
-            clear_old_copies(generation, earlier).await;
+            // failed on some. Clearing what is cleared changes nothing.
+            clear_old_copies(generation, on_this_node(), None).await;
 
             // Only seal Completed when:
             // 1. No disconnect interrupted this generation;
@@ -1833,21 +1835,22 @@ pub fn start_delegate_secret_migration() {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn legacy_entry_is(entry: &freenet_migrate::DelegateLineageEntry, key: &DelegateKey) -> bool {
-    entry.delegate_key == key.bytes()
-}
-
 /// Clear earlier delegates that the walk is through with, so that it and the
 /// sweep have read their site lists. If the page is closed or the connection
 /// drops before the end, the next walk leads here again.
 #[cfg(target_arch = "wasm32")]
-async fn clear_old_copies(generation: u64, earlier: Vec<freenet_migrate::DelegateLineageEntry>) {
+async fn clear_old_copies(
+    generation: u64,
+    earlier: Vec<freenet_migrate::DelegateLineageEntry>,
+    only: Option<u32>,
+) {
     let channel = super::delegate_migration::wasm_transport::WasmChannel::new(generation);
     let mut sites: Vec<String> = state::SITES.peek().keys().cloned().collect();
     sites.extend(state::REMOVED_PREFIXES.peek().iter().cloned());
     let current = current_delegate_key();
-    for left in super::old_copies::clear_old_copies(&channel, &current, &earlier, &sites).await {
+    for left in
+        super::old_copies::clear_old_copies(&channel, &current, &earlier, only, &sites).await
+    {
         log(&format!("Delta: not cleared in delegate {left}"));
     }
 }
@@ -2145,9 +2148,10 @@ fn fire_legacy_migration() {
         // generation before V11, and no more removals are taken from any. Send
         // order therefore decides which generation's view is persisted, so
         // `legacy_sweep_plan` has the newest first: its list is the one the user
-        // last saw, and V12's removals arrive before V11's list. Replies can
-        // still overtake each other. Then a site that was removed under V12 can
-        // come back, and the user can remove it again.
+        // last saw, and V12's removals arrive before V11's list. A site
+        // that was removed under V12 can still come back if replies overtake
+        // each other, or if the current delegate had a list before it took over
+        // that removal. The user can remove it again.
         for (idx, legacy_delegate_key, req) in legacy_sweep_plan() {
             let mut payload = Vec::new();
             if into_writer(&req, &mut payload).is_err() {
@@ -3660,7 +3664,7 @@ mod known_sites_save_tests {
         let migration = body_of("pub fn start_delegate_secret_migration()");
         let (walk, after) = migration.split_once(".await;").unwrap();
         assert!(walk.contains("migration::TellDone") && walk.contains("clear_old_copies("));
-        assert!(after.contains("clear_old_copies(generation, earlier).await"));
+        assert!(after.contains("clear_old_copies(generation, on_this_node(), None).await"));
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! owner has signed.
 //!
 //! Edits that were not signed yet, and choices, stay behind in the earlier
-//! delegate. A move that its site list records is looked up again at the old
-//! site, where the owner has signed it.
+//! delegate. Of its site list, only the addresses, the names and the owner's
+//! role are taken. Contracts that it records, or a move, are looked up again:
+//! Delta knows its contracts, and the owner has signed the move at the old site.
 
 use super::delegate_migration::correlation::ERR_NO_SITE_BACKUP_PREFIX;
 use super::old_copies::CLEARED_GENERATIONS;
@@ -31,9 +32,7 @@ pub fn signed_part(generation: u32, reply: DelegateResponse) -> DelegateResponse
         },
         DelegateResponse::KnownSites(mut records) => {
             for record in &mut records {
-                if second_format::recorded_move(record).is_some() {
-                    record.contract_key_b58 = None;
-                }
+                record.contract_key_b58 = None;
             }
             DelegateResponse::KnownSites(records)
         }
@@ -55,6 +54,10 @@ fn signed_copy(prefix: &str, bytes: &[u8]) -> Option<Vec<u8>> {
             d.page_id == id && d.verify(&owner).is_ok()
         };
         state.deleted_pages.retain(|id, d| is_signed(*id, d));
+        // This number is not signed, and nothing needs it to be far ahead.
+        let pages = state.pages.keys().chain(state.deleted_pages.keys());
+        let last = pages.max().copied().unwrap_or_default();
+        state.next_page_id = state.next_page_id.min(last.saturating_add(1000));
         let prefix = prefix.to_string();
         state.verify(&SiteParameters { prefix }).ok()?;
         into_writer(&state, &mut signed).ok()?;

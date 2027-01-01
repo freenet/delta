@@ -38,32 +38,37 @@ pub fn is_blank(key: &VerifyingKey) -> bool {
     *key == SigningKey::from_bytes(&BLANK_KEY).verifying_key()
 }
 
-/// Clear every generation in `earlier`, and say what could not be cleared.
-/// `sites` are the addresses that this page knows, removed ones included.
+/// Clear the generations in `earlier`, or `only` one of them, and say what could
+/// not be cleared. `earlier` are those that are known to be on this node, and
+/// `sites` the addresses that this page knows, removed ones included.
 pub async fn clear_old_copies<C: DeltaDelegateChannel>(
     channel: &C,
     current: &DelegateKey,
     earlier: &[DelegateLineageEntry],
+    only: Option<u32>,
     sites: &[String],
 ) -> Vec<String> {
+    let clearing = |entry: &DelegateLineageEntry| Clearing {
+        channel,
+        current,
+        old: DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash)),
+        generation: entry.generation,
+        left: Vec::new(),
+    };
+    let cleared = |e: &&DelegateLineageEntry| e.generation < CLEARED_GENERATIONS;
     let mut left = Vec::new();
-    for entry in earlier {
-        if entry.generation >= CLEARED_GENERATIONS {
+    for entry in earlier.iter().filter(cleared) {
+        if only.is_some_and(|only| only != entry.generation) {
             continue;
         }
-        let old = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
-        let mut clearing = Clearing {
-            channel,
-            current,
-            old: &old,
-            generation: entry.generation,
-            left: Vec::new(),
-        };
-        if let Err(e) = clearing.run(sites).await {
-            clearing.left.push(e);
+        let later = earlier.iter().filter(cleared);
+        let later = later.filter(|e| e.generation > entry.generation);
+        let mut this = clearing(entry);
+        if let Err(e) = this.run(sites, later.map(clearing).collect()).await {
+            this.left.push(e);
         }
         let name = format!("V{}", entry.generation + 1);
-        left.extend(clearing.left.iter().map(|what| format!("{name}: {what}")));
+        left.extend(this.left.iter().map(|what| format!("{name}: {what}")));
     }
     left
 }
@@ -71,35 +76,37 @@ pub async fn clear_old_copies<C: DeltaDelegateChannel>(
 struct Clearing<'a, C> {
     channel: &'a C,
     current: &'a DelegateKey,
-    old: &'a DelegateKey,
+    old: DelegateKey,
     generation: u32,
     /// What stays, and why. A failed request ends the run as an `Err` instead.
     left: Vec<String>,
 }
 
 impl<C: DeltaDelegateChannel> Clearing<'_, C> {
-    async fn run(&mut self, sites: &[String]) -> Result<(), String> {
+    async fn run(&mut self, sites: &[String], later: Vec<Self>) -> Result<(), String> {
         let can = PredecessorCapabilities::of_generation(self.generation);
         let listed = if can.known_sites {
-            self.list(self.old).await?
+            self.list(&self.old).await?
         } else {
             Vec::new()
         };
-        self.clear_single_slot(can).await?;
-        if self.generation >= FIRST_WITH_SITE_SLOTS {
-            // Its own list does not have every site that it has a key of.
-            let mut all: BTreeSet<String> = sites.iter().cloned().collect();
-            all.extend(listed.iter().map(|r| r.prefix.clone()));
-            let stored = self.list(self.current).await?;
-            all.extend(stored.into_iter().map(|r| r.prefix));
-            for site in &all {
-                if can.per_prefix_key {
-                    self.clear_site_slot(site).await?;
-                } else {
-                    self.clear_unreadable_slot(site, &listed).await?;
-                }
-            }
+        let mut named: BTreeSet<String> = listed.iter().map(|r| r.prefix.clone()).collect();
+        let owner = self.single_slot_owner().await?;
+        named.extend(owner.as_ref().map(pubkey_to_prefix));
+        // Each later generation once took over the keys of this one, but not
+        // always the sites. So its slots are cleared before anything that names
+        // them is.
+        for mut later in later {
+            later.clear_slots(&named, &[]).await?;
+            self.left.append(&mut later.left);
         }
+        if let Some(owner) = owner {
+            self.clear_single_slot(can, owner).await?;
+        }
+        named.extend(sites.iter().cloned());
+        let stored = self.list(self.current).await?;
+        named.extend(stored.into_iter().map(|r| r.prefix));
+        self.clear_slots(&named, &listed).await?;
         // Last, because it says which slots there are.
         if self.left.is_empty() && !listed.is_empty() {
             self.clear_list(&listed).await?;
@@ -107,17 +114,37 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         Ok(())
     }
 
+    async fn clear_slots(
+        &mut self,
+        sites: &BTreeSet<String>,
+        listed: &[KnownSiteRecord],
+    ) -> Result<(), String> {
+        if self.generation < FIRST_WITH_SITE_SLOTS {
+            return Ok(());
+        }
+        let can = PredecessorCapabilities::of_generation(self.generation);
+        for site in sites {
+            if can.per_prefix_key {
+                self.clear_site_slot(site).await?;
+            } else {
+                self.clear_unreadable_slot(site, listed).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// The slot without a site. `GetPublicKey` reads no other, so its answer
     /// says for certain whose key is in there.
-    async fn clear_single_slot(&mut self, can: PredecessorCapabilities) -> Result<(), String> {
-        let Some(owner) = self.single_slot_owner().await? else {
-            return Ok(());
-        };
+    async fn clear_single_slot(
+        &mut self,
+        can: PredecessorCapabilities,
+        owner: VerifyingKey,
+    ) -> Result<(), String> {
         let site = pubkey_to_prefix(&owner);
         // V1 to V3 cannot hand out the key, but the current delegate may have
         // got it from a later generation or from an import.
         let key = if can.signing_key {
-            self.key(self.old, DelegateRequest::GetSigningKey).await?
+            self.key(&self.old, DelegateRequest::GetSigningKey).await?
         } else {
             self.site_key(self.current, &site).await?
         };
@@ -136,7 +163,7 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
     }
 
     async fn clear_site_slot(&mut self, site: &str) -> Result<(), String> {
-        let Some(key) = self.site_key(self.old, site).await? else {
+        let Some(key) = self.site_key(&self.old, site).await? else {
             return Ok(());
         };
         // Another site's key does not say what this slot holds.
@@ -147,7 +174,7 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
         }
         if self.current_has(site, &key).await? {
             self.store_blank(Some(site)).await?;
-            if self.site_key(self.old, site).await?.is_some() {
+            if self.site_key(&self.old, site).await?.is_some() {
                 self.left.push(format!("the key of {site} is still there"));
             }
         }
@@ -173,39 +200,46 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
 
     async fn clear_list(&mut self, listed: &[KnownSiteRecord]) -> Result<(), String> {
         let stored = self.list(self.current).await?;
-        let has = |records: &[KnownSiteRecord], old: &KnownSiteRecord| {
-            let same = |r: &KnownSiteRecord| {
-                r.prefix == old.prefix && (r.is_owner || r.is_tombstone() || !old.is_owner)
-            };
-            records.iter().any(same)
+        // A tab with an earlier Delta may have changed it since `listed`.
+        let again = self.list(&self.old).await?;
+        let only_here = |old: &&KnownSiteRecord| {
+            let of = |r: &&KnownSiteRecord| r.prefix == old.prefix;
+            let what = |r: &KnownSiteRecord| (r.is_owner, r.is_tombstone());
+            let has = |r: &KnownSiteRecord| r.is_owner || r.is_tombstone() || !old.is_owner;
+            !stored.iter().find(of).is_some_and(has)
+                || listed.iter().find(of).map(what) != Some(what(old))
         };
-        // A tab with an earlier Delta may have added a site since `listed`.
-        let again = self.list(self.old).await?;
-        let only_here = |old: &&KnownSiteRecord| !has(&stored, old) || !has(listed, old);
         if let Some(record) = again.iter().find(only_here) {
             let site = &record.prefix;
             self.left.push(format!("only its list has {site}"));
             return Ok(());
         }
         let request = DelegateRequest::StoreKnownSites { sites: Vec::new() };
-        match self.ask(self.old, request).await? {
+        match self.ask(&self.old, request).await? {
             DelegateResponse::SitesStored => Ok(()),
             _ => Err("the site list was not replaced".into()),
         }
     }
 
-    /// Give the current delegate this key of `site`, and say whether it hands
-    /// it out again. It gets the key even if it seems to have it, because a site
-    /// that moved has the same key at both addresses, and the reply does not say
-    /// which of them it is about.
+    /// Give the current delegate this key of `site`, unless it has another one,
+    /// and say whether it hands it out again. It gets the key even if it seems
+    /// to have it, because a site that moved has the same key at both addresses,
+    /// and the reply does not say which of them it is about.
     async fn current_has(&mut self, site: &str, key: &[u8; 32]) -> Result<bool, String> {
-        let request = DelegateRequest::StoreSigningKey {
-            key_bytes: key.to_vec(),
-            prefix: Some(site.into()),
-        };
-        let stored = self.ask(self.current, request).await?;
         let held = self.site_key(self.current, site).await?;
-        let same = matches!(stored, DelegateResponse::KeyStored) && held.as_ref() == Some(key);
+        // It answers with the key in its single slot if it has none for `site`.
+        let has_another =
+            held.is_some_and(|k| k != *key && signing_key_site(&k, site).as_deref() == Some(site));
+        let mut same = false;
+        if !has_another {
+            let request = DelegateRequest::StoreSigningKey {
+                key_bytes: key.to_vec(),
+                prefix: Some(site.into()),
+            };
+            let stored = self.ask(self.current, request).await?;
+            let held = self.site_key(self.current, site).await?;
+            same = matches!(stored, DelegateResponse::KeyStored) && held.as_ref() == Some(key);
+        }
         if !same {
             let what = format!("the current delegate does not have this key of {site}");
             self.left.push(what);
@@ -218,14 +252,14 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
             key_bytes: BLANK_KEY.to_vec(),
             prefix: site.map(Into::into),
         };
-        match self.ask(self.old, request).await? {
+        match self.ask(&self.old, request).await? {
             DelegateResponse::KeyStored => Ok(()),
             _ => Err("a key was not replaced".into()),
         }
     }
 
     async fn single_slot_owner(&self) -> Result<Option<VerifyingKey>, String> {
-        match self.ask(self.old, DelegateRequest::GetPublicKey).await? {
+        match self.ask(&self.old, DelegateRequest::GetPublicKey).await? {
             DelegateResponse::PublicKey(owner) => Ok(Some(owner).filter(|o| !is_blank(o))),
             DelegateResponse::Error(e) if is_no_usable_signing_key(&e) => Ok(None),
             _ => Err("no answer about its key".into()),
@@ -257,7 +291,7 @@ impl<C: DeltaDelegateChannel> Clearing<'_, C> {
             DelegateResponse::KnownSites(records) => Ok(records),
             // Nobody can read such a list, and it does not get better.
             DelegateResponse::Error(e)
-                if of == self.old && e.starts_with(correlation::ERR_KNOWN_SITES_DECODE_PREFIX) =>
+                if *of == self.old && e.starts_with(correlation::ERR_KNOWN_SITES_DECODE_PREFIX) =>
             {
                 Ok(Vec::new())
             }
