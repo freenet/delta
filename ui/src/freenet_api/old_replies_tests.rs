@@ -1,6 +1,9 @@
 use super::super::delegate_migration::correlation::is_no_backup_error_for;
 use super::*;
-use delta_core::{pubkey_to_prefix, KnownSiteRecord, Page, SignedPageDeletion, SiteConfig};
+use ciborium::de::from_reader;
+use delta_core::{
+    pubkey_to_prefix, KnownSiteRecord, Page, SignedPageDeletion, SiteConfig, SiteState,
+};
 use ed25519_dalek::{Signature, SigningKey};
 
 const V12: u32 = 11;
@@ -72,6 +75,26 @@ fn the_next_page_number_stays_near_the_signed_ones() {
     let mut state = copy();
     state.next_page_id = u64::MAX;
     assert_eq!(take(&state).unwrap().next_page_id, 1003);
+}
+
+#[test]
+fn a_page_that_delta_did_not_number_is_not_taken() {
+    use ed25519_dalek::Signer;
+    let id = crate::state::MAX_COUNTED_PAGE_ID + 1;
+    let mut page = Page::new(id, "t".into(), "c".into(), 100, &key(1));
+    // Signed without its order, as Delta did at first.
+    let mut signed = b"delta:page:".to_vec();
+    signed.extend(id.to_le_bytes());
+    signed.extend(b"tc");
+    signed.extend(100u64.to_le_bytes());
+    page.signature = key(1).sign(&signed);
+    page.verify(id, &key(1).verifying_key()).unwrap();
+    let mut state = copy();
+    state.pages.insert(id, page);
+    state.next_page_id = id + 1;
+    let mut without = copy();
+    without.next_page_id = 1003;
+    assert_eq!(take(&state), Some(without));
 }
 
 #[test]

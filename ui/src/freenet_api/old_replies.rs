@@ -8,9 +8,9 @@
 
 use super::delegate_migration::correlation::ERR_NO_SITE_BACKUP_PREFIX;
 use super::old_copies::CLEARED_GENERATIONS;
-use super::second_format;
-use ciborium::{de::from_reader, ser::into_writer};
-use delta_core::{DelegateResponse, SiteParameters, SiteState};
+use super::{operations, second_format};
+use ciborium::ser::into_writer;
+use delta_core::{DelegateResponse, SiteParameters};
 
 /// The part of `reply` to go on with. Everything that V1 to V12 send must pass
 /// through here before anything else sees it.
@@ -46,7 +46,7 @@ fn signed_copy(prefix: &str, bytes: &[u8]) -> Option<Vec<u8>> {
         let copy = second_format::signed_copy(&site, bytes)?;
         into_writer(&copy, &mut signed).ok()?;
     } else {
-        let mut state: SiteState = from_reader(bytes).ok()?;
+        let mut state = operations::decode_site_state(bytes).ok()?;
         let owner = state.owner;
         // A page that was being edited can be in a copy without a signature.
         state.pages.retain(|id, p| p.verify(*id, &owner).is_ok());
