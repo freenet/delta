@@ -1224,24 +1224,55 @@ pub async fn run_delegate_migration<C: DeltaDelegateChannel, M: MigrationMarkerS
     .await
 }
 
-/// The entries of `lineage` that this node has: those that answered the walk, or
-/// any other request of this page (`observed_legacy_mask`).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn installed_predecessors(
+/// Tells `done` about each predecessor at the moment the walk is through with it.
+/// The walk as a whole takes minutes, because it waits 10 s for every generation
+/// that the node does not have.
+pub struct TellDone<M, F> {
+    pub markers: M,
+    pub done: F,
+}
+
+impl<M: MigrationMarkerStore, F: FnMut(&DelegateKey)> MigrationMarkerStore for TellDone<M, F> {
+    type Error = M::Error;
+
+    fn load(&self, predecessor: &DelegateKey) -> Result<Option<MigrationMarker>, Self::Error> {
+        self.markers.load(predecessor)
+    }
+
+    fn store(
+        &mut self,
+        predecessor: &DelegateKey,
+        marker: MigrationMarker,
+    ) -> Result<(), Self::Error> {
+        self.markers.store(predecessor, marker)?;
+        if matches!(marker, MigrationMarker::Done { .. }) {
+            (self.done)(predecessor);
+        }
+        Ok(())
+    }
+}
+
+/// The entries of `lineage` that [`TellDone`] did not tell about, although the
+/// node has them: they answered the walk or another request of this page
+/// (`observed_legacy_mask`).
+pub fn answered_but_not_done(
     lineage: &[DelegateLineageEntry],
     report: &DelegateMigrationReport,
     observed_legacy_mask: u64,
 ) -> Vec<DelegateLineageEntry> {
-    use freenet_migrate::PredecessorMigration::Unresponsive;
-    let silent = |generation: u32| {
-        let observed = observed_legacy_mask & 1u64.checked_shl(generation).unwrap_or(0) != 0;
-        let unanswered = |p: &freenet_migrate::PredecessorMigration| {
-            p.generation() == generation && matches!(p, Unresponsive { error: None, .. })
-        };
-        !observed && report.predecessors.iter().any(unanswered)
+    use freenet_migrate::PredecessorMigration as P;
+    let wanted = |generation: u32| {
+        let of = |p: &&P| p.generation() == generation;
+        match report.predecessors.iter().find(of) {
+            Some(P::Imported { .. } | P::NoData { .. }) | None => false,
+            Some(P::Unresponsive { error: None, .. }) => {
+                observed_legacy_mask & 1u64.checked_shl(generation).unwrap_or(0) != 0
+            }
+            Some(_) => true,
+        }
     };
-    let installed = lineage.iter().filter(|e| !silent(e.generation));
-    installed.cloned().collect()
+    let entries = lineage.iter().filter(|e| wanted(e.generation));
+    entries.cloned().collect()
 }
 
 /// Whether `report` represents a clean secret-migration pass that may seal

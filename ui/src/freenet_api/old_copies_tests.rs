@@ -1,5 +1,7 @@
 use super::super::delegate_migration::correlation::{ERR_NO_SIGNING_KEY, ERR_NO_SIGNING_KEY_V1_V5};
-use super::super::delegate_migration::installed_predecessors;
+use super::super::delegate_migration::{
+    answered_but_not_done, run_delegate_migration, MigrationMarkerStore, TellDone,
+};
 use super::super::delegate_migration_differential::{self as diff, block_on, prefix_of_seed, site};
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -371,7 +373,7 @@ fn the_walk_takes_nothing_from_a_cleared_delegate() {
 }
 
 #[test]
-fn only_delegates_that_answered_are_cleared() {
+fn a_delegate_that_answered_is_cleared_even_if_the_walk_failed() {
     use freenet_migrate::{DelegateMigrationReport, PredecessorMigration};
     let silent = |generation| PredecessorMigration::Unresponsive {
         key: key_of(generation),
@@ -391,9 +393,46 @@ fn only_delegates_that_answered_are_cleared() {
         predecessors: vec![empty, failed, silent(1), silent(0)],
     };
     let lineage: Vec<_> = (0..4).map(entry).collect();
-    let installed = installed_predecessors(&lineage, &report, 1 << 1);
-    let installed: Vec<_> = installed.iter().map(|e| e.generation).collect();
-    assert_eq!(installed, [1, 2, 3]);
+    let left = answered_but_not_done(&lineage, &report, 1 << 1);
+    let left: Vec<_> = left.iter().map(|e| e.generation).collect();
+    assert_eq!(left, [1, 2]);
+}
+
+/// The newest comes first, and does not wait for those the node does not have.
+#[test]
+fn a_delegate_is_cleared_as_soon_as_the_walk_is_through_with_it() {
+    let mut old = diff::DelegateFixture::modern();
+    old.per_prefix_keys.insert(prefix_of_seed(1), seed(1));
+    old.known_sites = vec![diff::site(&prefix_of_seed(1), "s")];
+    let mut missing = old.clone();
+    missing.reachable = false;
+    let fixture = diff::Fixture {
+        predecessors: vec![old.clone(), missing, old],
+        successor: diff::DelegateFixture::modern(),
+    };
+    let node = diff::FakeNode::new(&fixture);
+    let told = RefCell::new(Vec::new());
+    let mut markers = TellDone {
+        markers: diff::MemoryMarkers::default(),
+        done: |key: &DelegateKey| {
+            let asked = node
+                .log
+                .borrow()
+                .iter()
+                .any(|(k, _)| *k == diff::gen_hash(1));
+            told.borrow_mut().push((key.bytes()[31], asked));
+        },
+    };
+    let now = diff::delegate_key(diff::successor_key_bytes());
+    let lineage = fixture.lineage();
+    let walk = run_delegate_migration(&node, &mut markers, now, &lineage, vec![]);
+    block_on(walk);
+    assert!(markers
+        .load(&diff::delegate_key(diff::gen_hash(0)))
+        .unwrap()
+        .is_some());
+    // The last of the three was told before the missing one was asked.
+    assert_eq!(*told.borrow(), [(2, false), (0, true)]);
 }
 
 #[test]

@@ -1741,7 +1741,14 @@ pub fn start_delegate_secret_migration() {
 
         wasm_bindgen_futures::spawn_local(async move {
             let channel = migration::wasm_transport::WasmChannel::new(generation);
-            let mut markers = migration::wasm_transport::BrowserMarkers;
+            let mut markers = migration::TellDone {
+                markers: migration::wasm_transport::BrowserMarkers,
+                done: |done: &DelegateKey| {
+                    let is_done = |e: &&_| legacy_entry_is(e, done);
+                    let earlier = lineage.iter().filter(is_done).cloned().collect();
+                    wasm_bindgen_futures::spawn_local(clear_old_copies(generation, earlier));
+                },
+            };
             let report = migration::run_delegate_migration(
                 &channel,
                 &mut markers,
@@ -1755,20 +1762,9 @@ pub fn start_delegate_secret_migration() {
             // the save stays pending and the reconnect's load finishes it.
             resave_known_sites_if_saved_since(saves_before);
 
-            // Only now, so that the sweep and the walk have read the old site
-            // lists. If this is cut short, the next page load finishes it.
-            if secret_migration_generation_is_current(generation) {
-                let observed = observed_legacy_generations_mask();
-                let earlier = migration::installed_predecessors(&lineage, &report, observed);
-                let mut sites: Vec<String> = state::SITES.peek().keys().cloned().collect();
-                sites.extend(state::REMOVED_PREFIXES.peek().iter().cloned());
-                let left =
-                    super::old_copies::clear_old_copies(&channel, &successor, &earlier, &sites)
-                        .await;
-                for what in left {
-                    log(&format!("Delta: not cleared in delegate {what}"));
-                }
-            }
+            let observed = observed_legacy_generations_mask();
+            let earlier = migration::answered_but_not_done(&lineage, &report, observed);
+            clear_old_copies(generation, earlier).await;
 
             // Only seal Completed when:
             // 1. No disconnect interrupted this generation;
@@ -1828,6 +1824,25 @@ pub fn start_delegate_secret_migration() {
                 );
             }
         });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn legacy_entry_is(entry: &freenet_migrate::DelegateLineageEntry, key: &DelegateKey) -> bool {
+    entry.delegate_key == key.bytes()
+}
+
+/// Clear earlier delegates that the walk is through with, so that it and the
+/// sweep have read their site lists. If the page is closed or the connection
+/// drops before the end, the next walk leads here again.
+#[cfg(target_arch = "wasm32")]
+async fn clear_old_copies(generation: u64, earlier: Vec<freenet_migrate::DelegateLineageEntry>) {
+    let channel = super::delegate_migration::wasm_transport::WasmChannel::new(generation);
+    let mut sites: Vec<String> = state::SITES.peek().keys().cloned().collect();
+    sites.extend(state::REMOVED_PREFIXES.peek().iter().cloned());
+    let current = current_delegate_key();
+    for left in super::old_copies::clear_old_copies(&channel, &current, &earlier, &sites).await {
+        log(&format!("Delta: not cleared in delegate {left}"));
     }
 }
 
