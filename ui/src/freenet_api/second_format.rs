@@ -179,59 +179,22 @@ pub fn get(prefix: &str) -> Option<Second> {
     sites.get(prefix)?.second.as_deref().cloned()
 }
 
-thread_local! {
-    /// Sites whose latest change is not known to be in the delegate's copy, and
-    /// how often that copy has been written since.
-    static UNSAVED: std::cell::RefCell<BTreeMap<String, u8>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-
-/// Two tabs that disagree could otherwise write in turn forever.
-const MAX_WRITES: u8 = 3;
-
 /// Change a site, its view and the delegate's copy. Returns whether anything
 /// changed.
-///
-/// The delegate's copy is read first, and [`restored`] merges it in before it
-/// is written: another tab, or this one before a reload, may have put unsigned
-/// edits and choices there that nothing else has. It is then read again, until
-/// it is the same as what this tab has.
 pub fn change(
     prefix: &str,
     f: impl FnOnce(&mut Second) -> Result<(), String>,
 ) -> Result<bool, String> {
     let changed = change_here(prefix, f)?;
     if changed {
-        UNSAVED.with_borrow_mut(|unsaved| unsaved.insert(prefix.into(), 0));
-        delegate::read_site_backup(prefix);
+        delegate::backup_site(prefix);
     }
     Ok(changed)
 }
 
-/// Write the delegate's copy, unless it is `stored` already.
-fn save(prefix: &str, stored: &[u8]) {
-    let Some(writes) = UNSAVED.with_borrow(|unsaved| unsaved.get(prefix).copied()) else {
-        return;
-    };
-    let second = get(prefix).filter(|s| s.signed.is_some());
-    let mut bytes = vec![];
-    let written = second.map(|second| ciborium::ser::into_writer(&second, &mut bytes));
-    if !matches!(written, Some(Ok(()))) || bytes == stored {
-        UNSAVED.with_borrow_mut(|unsaved| unsaved.remove(prefix));
-    } else if writes < MAX_WRITES {
-        UNSAVED.with_borrow_mut(|unsaved| unsaved.insert(prefix.into(), writes + 1));
-        delegate::store_site_backup(prefix, bytes);
-        delegate::read_site_backup(prefix);
-    }
-}
-
 /// Go on after the connection was lost: save, sign and publish what is left.
 pub fn resume() {
-    let unsaved = UNSAVED.with_borrow_mut(|unsaved| {
-        unsaved.values_mut().for_each(|writes| *writes = 0);
-        unsaved.keys().cloned().collect::<Vec<_>>()
-    });
-    unsaved.iter().for_each(|p| delegate::read_site_backup(p));
+    delegate::resume_backups();
     let sites = state::SITES.peek();
     let edited = sites.values().filter(|s| {
         let second = s.second.as_ref();
@@ -245,11 +208,6 @@ pub fn resume() {
     // The answers show what the network lacks, and it is sent then.
     keys.iter().for_each(super::get_site);
     edited.iter().for_each(|p| start_flush(p));
-}
-
-/// The delegate has no copy of this site.
-pub fn no_backup(prefix: &str) {
-    save(prefix, &[]);
 }
 
 /// Change a site and its view. Writes `SITES` only if something changed,
@@ -402,7 +360,7 @@ pub fn start_flush(prefix: &str) {
 
 /// Say why `what` is not published yet, and whether a reload would lose it.
 fn notify_unpublished(prefix: &str, what: &str, why: &str) {
-    let only_here = UNSAVED.with_borrow(|unsaved| unsaved.contains_key(prefix));
+    let only_here = delegate::is_unsaved(prefix);
     state::notify(if only_here {
         format!(
             "{what} is only in this tab: {why}. Keep the tab open: Delta tries again when it is \
@@ -688,7 +646,7 @@ pub fn restored(prefix: &str, bytes: &[u8], is_legacy: bool) {
         change(prefix, merge)
     } else {
         let merged = change_here(prefix, merge);
-        save(prefix, bytes);
+        delegate::save_backup(prefix, bytes);
         merged
     };
     if let Err(e) = &merged {

@@ -376,11 +376,14 @@ pub fn import_site_key(token: String) -> Result<(), String> {
     if let Some(new) = moved_to {
         clear_tombstone(&new);
     }
+    // A listed site may have edits that are not on the network yet.
+    let held = SITES.peek().get(&prefix).map(|s| s.state.clone());
+    let held = held.filter(|state| state.owner == owner);
     let site = KnownSite {
-        name,
+        name: held.as_ref().map_or(name, |s| s.config.config.name.clone()),
         prefix: prefix.clone(),
         role: SiteRole::Owner,
-        state: SiteState::default(),
+        state: held.unwrap_or_default(),
         owner_pubkey: owner.to_bytes(),
         contract_key: Some(contract_key),
         second: None,
