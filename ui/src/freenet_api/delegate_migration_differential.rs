@@ -544,7 +544,8 @@ fn landed_from(state: &DelegateFixture) -> Landed {
 ///   to arrive wins (see `divergence_shipped_sweep_last_response_wins`).
 /// * The `KnownSites` arm unions real records only from the NEWEST legacy
 ///   delegate once the current delegate is authoritative
-///   (`is_newest_legacy_delegate` + `skip_older_legacy`), and drops legacy
+///   (`skip_older_legacy`; in the real lineage, from `LIVE_RECORDS_FROM` on),
+///   and drops legacy
 ///   tombstones in that state (`filter_applicable_tombstones` rule 1).
 /// * When legacy contributed anything, `save_known_sites()` persists the merged
 ///   view to the current delegate, and `GetSiteState` is requested from that

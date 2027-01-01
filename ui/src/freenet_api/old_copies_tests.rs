@@ -1,7 +1,5 @@
 use super::super::delegate_migration::correlation::{ERR_NO_SIGNING_KEY, ERR_NO_SIGNING_KEY_V1_V5};
-use super::super::delegate_migration::{
-    answered_but_not_done, run_delegate_migration, MigrationMarkerStore, TellDone,
-};
+use super::super::delegate_migration::{run_delegate_migration, MigrationMarkerStore, TellDone};
 use super::super::delegate_migration_differential::{self as diff, block_on, prefix_of_seed, site};
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -309,6 +307,128 @@ fn a_list_with_a_site_that_the_current_one_lacks_stays() {
     assert_eq!(node.of(NOW).keys(), [seed(1), seed(2)].into());
 }
 
+#[test]
+fn a_list_that_says_more_about_the_owner_stays() {
+    let mut now = with_sites(&[1]);
+    now.sites[0].is_owner = false;
+    let node = Node::with([(11, with_sites(&[1])), (NOW, now)]);
+    assert_eq!(node.clear().len(), 1);
+    assert_eq!(node.of(11).sites.len(), 1);
+}
+
+/// V7 cannot hand out the key of a site, so nothing shows what is overwritten.
+#[test]
+fn a_slot_that_cannot_be_read_needs_the_key_of_the_same_site() {
+    // The current delegate answers with the key in its single slot.
+    let mut now = with_sites(&[2]);
+    now.slots.clear();
+    now.single = Some(seed(9));
+    let node = Node::with([(6, with_sites(&[2])), (NOW, now)]);
+    assert_eq!(node.clear().len(), 1);
+    assert_eq!(node.of(6).keys(), [seed(2)].into());
+    assert_eq!(node.of(6).sites.len(), 1);
+}
+
+#[test]
+fn a_key_of_a_site_that_its_list_lacks_is_cleared_too() {
+    for generation in [6, 11] {
+        let mut old = with_sites(&[1, 2]);
+        old.sites.clear();
+        // The current list has site 1, and only the page knows site 2.
+        let mut now = with_sites(&[1, 2]);
+        now.sites.pop();
+        let node = Node::with([(generation, old), (NOW, now)]);
+        let page = [prefix_of_seed(2)];
+        block_on(clear_old_copies(
+            &node,
+            &key_of(NOW),
+            &[entry(generation)],
+            &page,
+        ));
+        assert!(node.of(generation).keys().is_empty(), "{generation}");
+    }
+}
+
+/// Passes requests on, after `before` has seen them.
+struct Before<'a, F>(&'a Node, F);
+
+impl<F: Fn(&Node, &DelegateKey, &DelegateRequest)> DeltaDelegateChannel for Before<'_, F> {
+    type Error = &'static str;
+    async fn request(
+        &self,
+        target: &DelegateKey,
+        request: DelegateRequest,
+    ) -> Result<Option<DelegateResponse>, Self::Error> {
+        (self.1)(self.0, target, &request);
+        self.0.request(target, request).await
+    }
+}
+
+#[test]
+fn a_site_that_an_open_tab_adds_to_an_earlier_delegate_is_not_forgotten() {
+    let fresh = || Node::with([(11, with_sites(&[1, 2])), (NOW, with_sites(&[1, 2]))]);
+    let whole = fresh();
+    whole.clear();
+    let steps = whole.asked.get();
+    for step in 0..steps {
+        let node = fresh();
+        let replaces = Cell::new(false);
+        let channel = Before(&node, |node: &Node, _: &_, request: &_| {
+            if node.asked.get() == step {
+                replaces.set(matches!(request, DelegateRequest::StoreKnownSites { .. }));
+                let mut delegates = node.delegates.borrow_mut();
+                let old = delegates.get_mut(&11).unwrap();
+                old.slots.insert(prefix_of_seed(3), seed(3));
+                old.sites.push(site(&prefix_of_seed(3), "s"));
+            }
+        });
+        block_on(clear_old_copies(&channel, &key_of(NOW), &[entry(11)], &[]));
+        // One round trip is left open, as in `save_known_sites`.
+        let listed = node
+            .of(11)
+            .sites
+            .iter()
+            .any(|r| r.prefix == prefix_of_seed(3));
+        assert_eq!(listed, !replaces.get(), "{step} of {steps}");
+        assert!(node.of(11).keys().contains(&seed(3)) || node.of(NOW).keys().contains(&seed(3)));
+    }
+}
+
+/// A site that moved has the same key at both addresses.
+#[test]
+fn a_reply_about_the_old_address_does_not_stand_for_the_new_one() {
+    let (old_site, new_site) = (prefix_of_seed(5), second_site());
+    let mut old = with_sites(&[5]);
+    old.slots.insert(new_site.clone(), seed(5));
+    let node = Node::with([(11, old), (NOW, with_sites(&[5]))]);
+    struct AboutTheOld<'a>(&'a Node, String);
+    impl DeltaDelegateChannel for AboutTheOld<'_> {
+        type Error = &'static str;
+        async fn request(
+            &self,
+            target: &DelegateKey,
+            mut request: DelegateRequest,
+        ) -> Result<Option<DelegateResponse>, Self::Error> {
+            if let DelegateRequest::GetSigningKeyForPrefix { prefix } = &mut request {
+                if *target == key_of(NOW) {
+                    prefix.clone_from(&self.1);
+                }
+            }
+            self.0.request(target, request).await
+        }
+    }
+    let channel = AboutTheOld(&node, old_site);
+    let sites = [new_site.clone()];
+    block_on(clear_old_copies(
+        &channel,
+        &key_of(NOW),
+        &[entry(11)],
+        &sites,
+    ));
+    assert!(node.of(11).keys().is_empty());
+    assert_eq!(node.of(NOW).slots.get(&new_site), Some(&seed(5)));
+}
+
 /// A reply to another request of the page that is taken for ours.
 #[test]
 fn a_mixed_up_reply_never_clears_a_key_that_was_not_seen() {
@@ -370,32 +490,6 @@ fn the_walk_takes_nothing_from_a_cleared_delegate() {
     });
     assert_eq!(landed.signing_keys, [(site, seed(1))].into());
     assert_eq!(predecessors, [diff::Classification::NoData]);
-}
-
-#[test]
-fn a_delegate_that_answered_is_cleared_even_if_the_walk_failed() {
-    use freenet_migrate::{DelegateMigrationReport, PredecessorMigration};
-    let silent = |generation| PredecessorMigration::Unresponsive {
-        key: key_of(generation),
-        generation,
-        error: None,
-    };
-    let failed = PredecessorMigration::Unresponsive {
-        key: key_of(2),
-        generation: 2,
-        error: Some("no reply".into()),
-    };
-    let empty = PredecessorMigration::NoData {
-        key: key_of(3),
-        generation: 3,
-    };
-    let report = DelegateMigrationReport {
-        predecessors: vec![empty, failed, silent(1), silent(0)],
-    };
-    let lineage: Vec<_> = (0..4).map(entry).collect();
-    let left = answered_but_not_done(&lineage, &report, 1 << 1);
-    let left: Vec<_> = left.iter().map(|e| e.generation).collect();
-    assert_eq!(left, [1, 2]);
 }
 
 /// The newest comes first, and does not wait for those the node does not have.

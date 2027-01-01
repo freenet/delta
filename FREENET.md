@@ -26,7 +26,7 @@ This file enumerates the Freenet contracts and delegates published from this rep
 ## Delegates
 
 ### site-delegate
-- **Purpose:** Executes Delta-specific background logic on the user's own node, including per-site secret storage and legacy-migration probing.
+- **Purpose:** Executes Delta-specific background logic on the user's own node, including per-site secret storage and legacy-migration probing. It answers only Delta itself, so another app gets an error for every request.
 - **Source:** [`delegates/site-delegate/`](delegates/site-delegate/)
 - **Migration:** re-keys on any WASM change (code, a dependency bump, even a version-string bump); [`legacy_delegates.toml`](legacy_delegates.toml) records every prior generation.
 

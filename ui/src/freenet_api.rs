@@ -11,6 +11,7 @@ mod delegate_migration_differential;
 pub(crate) mod moving;
 #[allow(dead_code)]
 pub(crate) mod old_copies;
+mod old_replies;
 #[allow(dead_code)]
 mod operations;
 #[allow(dead_code)]

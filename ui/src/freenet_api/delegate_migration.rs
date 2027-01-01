@@ -801,6 +801,12 @@ impl core::fmt::Display for WriteError {
     }
 }
 
+/// V11. Once the current delegate has a site list, the live records of earlier
+/// delegates count only from this generation on. It is not simply the newest,
+/// because V12 was current for so short a time that many nodes never had it.
+/// Move it only to a generation that has been current for months.
+pub const LIVE_RECORDS_FROM: u32 = 10;
+
 /// Delta's own import path, as the library's successor writer.
 ///
 /// Every arm is **never-clobber**: it reads the successor's current value first
@@ -862,15 +868,15 @@ impl<'a, C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'a, 
 
     /// Whether LIVE known-sites records from `generation` may be unioned in.
     ///
-    /// Only the NEWEST predecessor's live records are, which preserves the rule
-    /// the shipped sweep encodes in `super::delegate::is_newest_legacy_delegate`
-    /// and its "generation-aware reconciliation" comment. The reason is specific
-    /// and load-bearing:
+    /// Those from [`LIVE_RECORDS_FROM`] on are, and the sweep has the same rule
+    /// ("generation-aware reconciliation" in `super::delegate`). The reason is
+    /// specific and load-bearing:
     ///
-    /// * The newest predecessor is POST-TOMBSTONE (the convention has existed
-    ///   since delegate V3), so a site removed while it was current is recorded
-    ///   there as a TOMBSTONE, never as a live record. Unioning it cannot
-    ///   resurrect a removed site.
+    /// * These predecessors are POST-TOMBSTONE (the convention has existed
+    ///   since delegate V3), so a site removed while one was current is recorded
+    ///   there as a TOMBSTONE, never as a live record. The walk asks the newest
+    ///   first, and the first record of a site wins, so a removal under V12
+    ///   beats V11's live record.
     /// * An OLDER predecessor can hold a FROZEN live record for a site removed
     ///   later, because a pre-tombstone removal deleted the record only from the
     ///   delegate that was current at removal time. Unioning those WOULD
@@ -885,7 +891,7 @@ impl<'a, C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'a, 
     /// only ever remove.
     fn accepts_site_records_from(&self, generation: u32) -> bool {
         self.newest_generation
-            .is_none_or(|newest| generation == newest)
+            .is_none_or(|newest| generation >= newest.min(LIVE_RECORDS_FROM))
     }
 
     /// Ask the successor for a value, mapping transport failure to [`WriteError`].
@@ -1250,29 +1256,6 @@ impl<M: MigrationMarkerStore, F: FnMut(&DelegateKey)> MigrationMarkerStore for T
         }
         Ok(())
     }
-}
-
-/// The entries of `lineage` that [`TellDone`] did not tell about, although the
-/// node has them: they answered the walk or another request of this page
-/// (`observed_legacy_mask`).
-pub fn answered_but_not_done(
-    lineage: &[DelegateLineageEntry],
-    report: &DelegateMigrationReport,
-    observed_legacy_mask: u64,
-) -> Vec<DelegateLineageEntry> {
-    use freenet_migrate::PredecessorMigration as P;
-    let wanted = |generation: u32| {
-        let of = |p: &&P| p.generation() == generation;
-        match report.predecessors.iter().find(of) {
-            Some(P::Imported { .. } | P::NoData { .. }) | None => false,
-            Some(P::Unresponsive { error: None, .. }) => {
-                observed_legacy_mask & 1u64.checked_shl(generation).unwrap_or(0) != 0
-            }
-            Some(_) => true,
-        }
-    };
-    let entries = lineage.iter().filter(|e| wanted(e.generation));
-    entries.cloned().collect()
 }
 
 /// Whether `report` represents a clean secret-migration pass that may seal
@@ -2334,6 +2317,39 @@ mod tests {
     }
 
     // --- adapter: decisions must be safe under mis-correlation ---
+
+    /// V8 to V12. `LIVE_RECORDS_FROM` is V11.
+    #[test]
+    fn the_site_list_comes_from_v11_if_the_node_never_had_v12() {
+        let holding = |tags: &[u8]| {
+            let mut delegate = diff::DelegateFixture::modern();
+            let records = tags
+                .iter()
+                .map(|t| diff::site(&diff::prefix_of_seed(*t), "s"));
+            delegate.known_sites = records.collect();
+            delegate
+        };
+        let mut v12 = holding(&[4]);
+        v12.reachable = false;
+        let (v10, v11) = (holding(&[1]), holding(&[2, 3]));
+        let mut fixture = diff::Fixture {
+            predecessors: vec![holding(&[]), holding(&[]), v10, v11, v12],
+            successor: diff::DelegateFixture::modern(),
+        };
+        let last = fixture.lineage()[4].generation;
+        assert_eq!(last, LIVE_RECORDS_FROM + 1, "fixture: the last is V12");
+        let sites = |tags: &[u8]| tags.iter().map(|t| diff::prefix_of_seed(*t)).collect();
+        let (landed, _) = diff::run_adoption(&fixture);
+        assert_eq!(landed.live_sites, sites(&[2, 3]));
+
+        // With V12 there, both count, and a removal under V12 stands.
+        fixture.predecessors[4].reachable = true;
+        let removed = KnownSiteRecord::tombstone(diff::prefix_of_seed(3));
+        fixture.predecessors[4].known_sites.push(removed);
+        let (landed, _) = diff::run_adoption(&fixture);
+        assert_eq!(landed.live_sites, sites(&[2, 4]));
+        assert_eq!(landed.tombstoned_sites, sites(&[3]));
+    }
 
     /// The last-write gate in `import_signing_key`, pinned directly: bytes
     /// that do not derive the supplied prefix are refused BEFORE any delegate

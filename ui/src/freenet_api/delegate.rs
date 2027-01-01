@@ -666,18 +666,12 @@ fn current_delegate_key() -> DelegateKey {
     delegate.key().clone()
 }
 
-/// Whether `responding_key` is the NEWEST legacy delegate — the last entry in
-/// `legacy_delegates.toml`, i.e. the delegate immediately preceding the
-/// current one. Only this legacy delegate's KnownSites real records are
-/// unioned into the current view once the current delegate is authoritative
-/// (see the KnownSites handler for the generation-aware rationale).
-fn is_newest_legacy_delegate(responding_key: &DelegateKey) -> bool {
-    let Some((newest_key, newest_hash)) = LEGACY_DELEGATES.last() else {
-        return false;
-    };
-    let key_matches = responding_key.bytes() == newest_key.as_slice();
-    let hash_matches = **responding_key.code_hash() == *newest_hash;
-    key_matches && hash_matches
+/// Whether the real `KnownSites` records of this earlier delegate are unioned
+/// into the current view once the current delegate is authoritative (see the
+/// KnownSites handler for the generation-aware rationale).
+fn live_records_count(responding_key: &DelegateKey) -> bool {
+    legacy_generation_of(responding_key)
+        .is_some_and(|g| g as u32 >= super::delegate_migration::LIVE_RECORDS_FROM)
 }
 
 /// Whether a legacy delegate with `capabilities` can deserialize `request`.
@@ -776,7 +770,7 @@ fn site_state_follow_ups(
 
 /// The legacy sweep's dispatch list: `(generation, delegate, request)`.
 ///
-/// Generation-major, oldest first, in the fixed `GetPublicKey` /
+/// Generation-major, newest first, in the fixed `GetPublicKey` /
 /// `GetKnownSites` / `GetSigningKey` order — the order is load-bearing, see the
 /// NOTE in [`fire_legacy_migration`]. Requests a generation cannot deserialize
 /// are left out.
@@ -787,7 +781,7 @@ fn legacy_sweep_plan() -> Vec<(usize, DelegateKey, delta_core::DelegateRequest)>
         delta_core::DelegateRequest::GetSigningKey,
     ];
     let mut plan = Vec::new();
-    for generation in 0..LEGACY_DELEGATES.len() {
+    for generation in (0..LEGACY_DELEGATES.len()).rev() {
         let capabilities = PredecessorCapabilities::of_generation(generation as u32);
         for request in &requests {
             if legacy_understands(capabilities, request) {
@@ -1098,6 +1092,11 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
             } else if let Some(gen) = legacy_generation_of(&responding_key) {
                 note_observed_legacy_generation(gen);
             }
+            // Before the migration or anything below sees it.
+            let response = match legacy_generation_of(&responding_key) {
+                Some(gen) => super::old_replies::signed_part(gen as u32, response),
+                None => response,
+            };
             // Offer the reply to any in-flight `freenet-migrate` round-trip, and
             // then FALL THROUGH to the normal handling regardless.
             //
@@ -1197,6 +1196,8 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                             site.owner_pubkey = vk.to_bytes();
                         }
                         became_owner(&prefix);
+                        // An earlier delegate says so only until it is cleared.
+                        save_known_sites();
                     }
                 }
                 DelegateResponse::SignedPage { page_id, page } => {
@@ -1286,10 +1287,10 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     //
                     // Once the current delegate is authoritative
                     // (CURRENT_SITES_LOADED), we UNION real records only from
-                    // the NEWEST legacy delegate (the one immediately preceding
-                    // current), and skip OLDER ones. Rationale:
-                    //   * The newest legacy delegate reflects the user's site
-                    //     list as of just before the current delegate's
+                    // the newest legacy delegates (`LIVE_RECORDS_FROM` on),
+                    // and skip OLDER ones. Rationale:
+                    //   * The newest one that the node has reflects the user's
+                    //     site list as of just before the current delegate's
                     //     upgrade, so it carries a genuinely-new site that was
                     //     never migrated forward (the real 0.6->0.8 case). Its
                     //     records are still filtered by REMOVED_PREFIXES and
@@ -1306,7 +1307,7 @@ pub fn handle_delegate_response(responding_key: DelegateKey, values: Vec<Outboun
                     //     removed site. We must not.
                     let skip_older_legacy = is_legacy
                         && *CURRENT_SITES_LOADED.read()
-                        && !is_newest_legacy_delegate(&responding_key);
+                        && !live_records_count(&responding_key);
                     if skip_older_legacy {
                         log(&format!(
                             "Delta: skipping {} known site(s) from an older legacy delegate (current authoritative)",
@@ -1762,8 +1763,13 @@ pub fn start_delegate_secret_migration() {
             // the save stays pending and the reconnect's load finishes it.
             resave_known_sites_if_saved_since(saves_before);
 
+            // Again for every one that the node has, because the walk may have
+            // failed on some. Clearing what is cleared only looks at it.
             let observed = observed_legacy_generations_mask();
-            let earlier = migration::answered_but_not_done(&lineage, &report, observed);
+            let answered = |e: &&freenet_migrate::DelegateLineageEntry| {
+                observed & 1u64.checked_shl(e.generation).unwrap_or(0) != 0
+            };
+            let earlier = lineage.iter().filter(answered).cloned().collect();
             clear_old_copies(generation, earlier).await;
 
             // Only seal Completed when:
@@ -2136,13 +2142,12 @@ fn fire_legacy_migration() {
         // measurable time — but with an empty current delegate the FIRST
         // non-empty legacy reply latches `CURRENT_SITES_LOADED` and calls
         // `save_known_sites()`, after which `skip_older_legacy` discards every
-        // remaining generation bar the newest. Send order therefore decides
-        // which generation's view is persisted. #52 proposed reversing this to
-        // newest-first; that may well be an improvement (the newest generation
-        // is the one the reconciliation rules already treat as authoritative),
-        // but it is a change to stored data and belongs in its own change with
-        // its own tests, not smuggled in as a latency tweak. `legacy_sweep_plan`
-        // keeps the order (oldest generation first, fixed request order).
+        // generation before V11, and no more removals are taken from any. Send
+        // order therefore decides which generation's view is persisted, so
+        // `legacy_sweep_plan` has the newest first: its list is the one the user
+        // last saw, and V12's removals arrive before V11's list. Replies can
+        // still overtake each other. Then a site that was removed under V12 can
+        // come back, and the user can remove it again.
         for (idx, legacy_delegate_key, req) in legacy_sweep_plan() {
             let mut payload = Vec::new();
             if into_writer(&req, &mut payload).is_err() {
@@ -2561,12 +2566,12 @@ mod tests {
 
     /// The sweep sends each generation exactly the requests it can decode, and
     /// nothing it can decode is dropped (a dropped request is silently lost
-    /// data). Also pins the load-bearing order: generation-major, oldest first,
+    /// data). Also pins the load-bearing order: generation-major, newest first,
     /// `GetPublicKey` / `GetKnownSites` / `GetSigningKey`.
     #[test]
     fn legacy_sweep_sends_each_generation_only_what_it_understands() {
         let mut expected = Vec::new();
-        for generation in 0..LEGACY_DELEGATES.len() {
+        for generation in (0..LEGACY_DELEGATES.len()).rev() {
             expected.push((generation, "GetPublicKey".to_string()));
             if generation >= V3 {
                 expected.push((generation, "GetKnownSites".to_string()));
@@ -2663,7 +2668,6 @@ mod tests {
         // Only these functions may touch the legacy table or build a legacy
         // key. `fire_legacy_migration` may only check emptiness / log the count.
         let allowed = [
-            "is_newest_legacy_delegate",
             "legacy_delegate_key",
             "legacy_generation_of",
             "legacy_targets",
@@ -2765,32 +2769,6 @@ mod tests {
             LEGACY_DELEGATES.len(),
             declared
         );
-    }
-
-    #[test]
-    fn newest_legacy_delegate_is_the_last_toml_entry() {
-        // Only the newest legacy delegate's KnownSites real records are
-        // unioned once the current delegate is authoritative. Misidentifying
-        // it would either resurrect old removals (unioning too many) or drop a
-        // genuine legacy-only migration (unioning too few).
-        assert!(
-            !LEGACY_DELEGATES.is_empty(),
-            "legacy delegates table must be populated"
-        );
-        let (newest_key, newest_hash) = LEGACY_DELEGATES.last().unwrap();
-        let newest = DelegateKey::new(*newest_key, CodeHash::new(*newest_hash));
-        assert!(is_newest_legacy_delegate(&newest));
-
-        if LEGACY_DELEGATES.len() > 1 {
-            let (old_key, old_hash) = LEGACY_DELEGATES.first().unwrap();
-            let oldest = DelegateKey::new(*old_key, CodeHash::new(*old_hash));
-            assert!(
-                !is_newest_legacy_delegate(&oldest),
-                "an older legacy delegate must not be treated as newest"
-            );
-        }
-        // The current delegate is not a legacy delegate at all.
-        assert!(!is_newest_legacy_delegate(&current_delegate_key()));
     }
 
     #[test]
@@ -3613,6 +3591,76 @@ mod known_sites_save_tests {
             assert!(take_sent().is_empty());
             assert!(OWNER_PREFIXES.read().is_empty());
         });
+    }
+
+    const V10: usize = 9;
+    const V11: usize = 10;
+    const V12: usize = 11;
+
+    fn earlier_list(generation: usize, records: Vec<KnownSiteRecord>) {
+        let records = DelegateResponse::KnownSites(records);
+        reply_from(legacy_delegate_key(generation), records);
+    }
+
+    #[test]
+    fn sites_from_v11_are_added_to_the_list_but_not_older_ones() {
+        in_tab(|| {
+            let mut delegate = FakeDelegate::holding(vec![record(IN_TAB, "In tab")]);
+            load_known_sites();
+            delegate.answer_all();
+            earlier_list(V11, vec![record(MOVED, "Moved")]);
+            earlier_list(V10, vec![record(ADDED, "Older")]);
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(IN_TAB, "In tab"), (MOVED, "Moved")]);
+        });
+    }
+
+    #[test]
+    fn a_site_removed_under_v12_does_not_come_back_from_v11() {
+        in_tab(|| {
+            let mut delegate = FakeDelegate::holding(vec![]);
+            load_known_sites();
+            delegate.answer_all();
+            earlier_list(V12, vec![KnownSiteRecord::tombstone(MOVED)]);
+            earlier_list(V11, vec![record(MOVED, "Moved"), record(IN_TAB, "In tab")]);
+            delegate.answer_all();
+            assert_eq!(delegate.live(), [(IN_TAB, "In tab")]);
+            assert_eq!(delegate.removed(), [MOVED]);
+        });
+    }
+
+    /// Its key slot is cleared after that, and then nothing else says so.
+    #[test]
+    fn an_owner_that_only_an_earlier_delegate_knows_is_saved() {
+        in_tab(|| {
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+            let mut visited = record(&delta_core::pubkey_to_prefix(&owner), "Mine");
+            visited.is_owner = false;
+            let mut delegate = FakeDelegate::holding(vec![visited]);
+            load_known_sites();
+            delegate.answer_all();
+            assert!(!delegate.stored[0].is_owner, "fixture: not known yet");
+            reply_from(legacy_delegate_key(0), DelegateResponse::PublicKey(owner));
+            delegate.answer_all();
+            assert!(delegate.stored[0].is_owner);
+        });
+    }
+
+    /// These calls are not compiled for the tests, so their source is checked.
+    #[test]
+    fn earlier_replies_are_reduced_first_and_earlier_delegates_cleared() {
+        let src = include_str!("delegate.rs");
+        let body_of = |sig: &str| {
+            let rest = src.split(sig).nth(1).unwrap();
+            &rest[..rest.find("\n}\n").unwrap()]
+        };
+        let handler = body_of("pub fn handle_delegate_response(");
+        let at = |what: &str| handler.find(what).unwrap();
+        assert!(at("old_replies::signed_part(") < at("wasm_transport::offer_response("));
+        let migration = body_of("pub fn start_delegate_secret_migration()");
+        let (walk, after) = migration.split_once(".await;").unwrap();
+        assert!(walk.contains("migration::TellDone") && walk.contains("clear_old_copies("));
+        assert!(after.contains("clear_old_copies(generation, earlier).await"));
     }
 
     #[test]
