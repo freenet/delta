@@ -635,6 +635,16 @@ fn received_whole(prefix: &str, site: &SiteId, found: SiteState) {
     }
 }
 
+/// The signed part of a delegate's copy, if it has one.
+pub fn signed_copy(site: &SiteId, bytes: &[u8]) -> Option<Second> {
+    let signed = from_reader::<Second, _>(bytes).ok()?.signed?;
+    signed.verify(site).ok()?;
+    Some(Second {
+        signed: Some(signed),
+        ..Default::default()
+    })
+}
+
 /// Merge a delegate's copy, and publish whatever only that copy had.
 pub fn restored(prefix: &str, bytes: &[u8], is_legacy: bool) {
     let (Some(site), Some(before)) = (address(prefix), get(prefix)) else {

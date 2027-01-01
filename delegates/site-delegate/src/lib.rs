@@ -13,6 +13,15 @@ use freenet_stdlib::prelude::{
 const LEGACY_SIGNING_KEY: &str = "delta:signing_key";
 const KNOWN_SITES_STORAGE_KEY: &str = "delta:known_sites";
 
+/// The web addresses of Delta, the only app this delegate serves: the one it
+/// was first published at, and the one it will move to, which is made from
+/// post-quantum keys (freenet/freenet-core#6568). Both reach the same secrets.
+/// They are also in `published-contract/`.
+const DELTA_APPS: [&str; 2] = [
+    "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr",
+    "A8H3w4V798ZZJRhGHsq9cnmX9ZtR2Y37p7GHJBn7gB4K",
+];
+
 fn signing_key_for_prefix(prefix: &str) -> String {
     format!("delta:signing_key:{prefix}")
 }
@@ -35,7 +44,12 @@ impl DelegateInterface for SiteDelegate {
         // any `Delegate(..)` origin is rejected. The trailing wildcard
         // guards against future variants.
         match origin {
-            Some(MessageOrigin::WebApp(_)) => {}
+            Some(MessageOrigin::WebApp(app)) if DELTA_APPS.contains(&app.encode().as_str()) => {}
+            Some(MessageOrigin::WebApp(app)) => {
+                return Err(DelegateError::Other(format!(
+                    "site-delegate serves only Delta (caller: {app})"
+                )));
+            }
             Some(MessageOrigin::Delegate(caller)) => {
                 return Err(DelegateError::Other(format!(
                     "site-delegate does not accept inter-delegate calls (caller: {caller})"
@@ -94,8 +108,10 @@ fn handle_app_message(
                     Some(p) => signing_key_for_prefix(p),
                     None => LEGACY_SIGNING_KEY.to_string(),
                 };
-                ctx.set_secret(storage_key.as_bytes(), &key_bytes);
-                DelegateResponse::KeyStored
+                stored(
+                    Secrets::write(ctx, &storage_key, &key_bytes),
+                    DelegateResponse::KeyStored,
+                )
             }
         }
 
@@ -157,8 +173,10 @@ fn handle_app_message(
             let mut buf = Vec::new();
             into_writer(&sites, &mut buf)
                 .map_err(|e| DelegateError::Other(format!("CBOR serialization: {e}")))?;
-            ctx.set_secret(KNOWN_SITES_STORAGE_KEY.as_bytes(), &buf);
-            DelegateResponse::SitesStored
+            stored(
+                Secrets::write(ctx, KNOWN_SITES_STORAGE_KEY, &buf),
+                DelegateResponse::SitesStored,
+            )
         }
 
         DelegateRequest::GetKnownSites => {
@@ -177,8 +195,10 @@ fn handle_app_message(
             state_bytes,
         } => {
             let key = format!("delta:site_state:{prefix}");
-            ctx.set_secret(key.as_bytes(), &state_bytes);
-            DelegateResponse::SiteStateStored
+            stored(
+                Secrets::write(ctx, &key, &state_bytes),
+                DelegateResponse::SiteStateStored,
+            )
         }
 
         DelegateRequest::GetSiteState { prefix } => {
@@ -195,6 +215,15 @@ fn handle_app_message(
     };
 
     reply(&response)
+}
+
+/// `response`, if the node did store the secret.
+fn stored(ok: bool, response: DelegateResponse) -> DelegateResponse {
+    if ok {
+        response
+    } else {
+        DelegateResponse::Error("the node could not store this".into())
+    }
 }
 
 fn reply<T: serde::Serialize>(response: &T) -> Result<Vec<OutboundDelegateMsg>, DelegateError> {
@@ -328,6 +357,7 @@ fn parse_signing_key(key_bytes: &[u8]) -> Result<SigningKey, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freenet_stdlib::prelude::ContractInstanceId;
     use std::collections::HashMap;
 
     fn store(entries: &[(&str, Vec<u8>)]) -> HashMap<String, Vec<u8>> {
@@ -493,6 +523,142 @@ mod tests {
         }
     }
 
+    // Which apps are served ---------------------------------------------------
+
+    fn send(app: [u8; 32], payload: Vec<u8>) -> Result<Vec<OutboundDelegateMsg>, DelegateError> {
+        SiteDelegate::process(
+            &mut DelegateCtx::default(),
+            Parameters::from(vec![]),
+            Some(MessageOrigin::WebApp(ContractInstanceId::new(app))),
+            InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(payload)),
+        )
+    }
+
+    fn bytes(value: &impl serde::Serialize) -> Vec<u8> {
+        let mut out = vec![];
+        into_writer(value, &mut out).unwrap();
+        out
+    }
+
+    fn address(b58: &str) -> [u8; 32] {
+        let id = ContractInstanceId::try_from(b58.to_string()).unwrap();
+        id.as_bytes().try_into().unwrap()
+    }
+
+    /// One of each request that the delegate understands.
+    fn every_request() -> Vec<Vec<u8>> {
+        let prefix = Some("abcdef1234".to_string());
+        let config = delta_core::SiteConfig {
+            version: 1,
+            name: "name".into(),
+            description: String::new(),
+        };
+        let requests = vec![
+            DelegateRequest::StoreSigningKey {
+                key_bytes: vec![1; 32],
+                prefix: prefix.clone(),
+            },
+            DelegateRequest::SignPage {
+                page_id: 1,
+                title: String::new(),
+                content: String::new(),
+                updated_at: 1,
+                order: 0,
+                prefix: prefix.clone(),
+            },
+            DelegateRequest::SignPageDeletion {
+                page_id: 1,
+                deleted_at: 1,
+                prefix: prefix.clone(),
+            },
+            DelegateRequest::SignConfig { config, prefix },
+            DelegateRequest::GetPublicKey,
+            DelegateRequest::GetSigningKey,
+            DelegateRequest::GetSigningKeyForPrefix {
+                prefix: "abcdef1234".into(),
+            },
+            DelegateRequest::StoreKnownSites { sites: vec![] },
+            DelegateRequest::GetKnownSites,
+            DelegateRequest::StoreSiteState {
+                prefix: "abcdef1234".into(),
+                state_bytes: vec![1],
+            },
+            DelegateRequest::GetSiteState {
+                prefix: "abcdef1234".into(),
+            },
+        ];
+        // A new request must be added above.
+        for request in &requests {
+            match request {
+                DelegateRequest::StoreSigningKey { .. }
+                | DelegateRequest::SignPage { .. }
+                | DelegateRequest::SignPageDeletion { .. }
+                | DelegateRequest::SignConfig { .. }
+                | DelegateRequest::GetPublicKey
+                | DelegateRequest::GetSigningKey
+                | DelegateRequest::GetSigningKeyForPrefix { .. }
+                | DelegateRequest::StoreKnownSites { .. }
+                | DelegateRequest::GetKnownSites
+                | DelegateRequest::StoreSiteState { .. }
+                | DelegateRequest::GetSiteState { .. } => {}
+            }
+        }
+        let second = [
+            sign("x"),
+            SiteAction::AddSiteKey(KeySource::Secret(Secret::new(&[1; 32]))),
+        ]
+        .map(|action| SiteRequest {
+            request_id: 1,
+            action,
+        });
+        let first = requests.iter().map(bytes);
+        first.chain(second.iter().map(bytes)).collect()
+    }
+
+    #[test]
+    fn both_addresses_of_delta_are_served() {
+        for app in DELTA_APPS {
+            for request in every_request() {
+                assert_eq!(send(address(app), request).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_app_is_served() {
+        let mut others = vec![[0; 32], [42; 32], [255; 32]];
+        for app in DELTA_APPS {
+            for byte in [0, 15, 31] {
+                let mut near = address(app);
+                near[byte] ^= 1;
+                others.push(near);
+            }
+        }
+        for app in others {
+            for request in every_request() {
+                let refused = send(app, request).unwrap_err().to_string();
+                assert!(refused.contains("serves only Delta"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_addresses_are_those_that_delta_is_published_at() {
+        let published = [
+            include_str!("../../../published-contract/contract-id.txt"),
+            include_str!("../../../published-contract/contract-id-pq.txt"),
+        ];
+        assert_eq!(DELTA_APPS, published.map(str::trim));
+    }
+
+    #[test]
+    fn a_failed_write_is_not_reported_as_stored() {
+        let failed = stored(false, DelegateResponse::KeyStored);
+        assert!(matches!(failed, DelegateResponse::Error(_)));
+        let ok = stored(true, DelegateResponse::KeyStored);
+        assert!(matches!(ok, DelegateResponse::KeyStored));
+    }
+
     // Second-format sites -----------------------------------------------------
 
     use delta_delegate_protocol::Secret;
@@ -606,11 +772,6 @@ mod tests {
 
     #[test]
     fn the_two_kinds_of_message_are_never_mistaken_for_each_other() {
-        fn bytes(value: &impl serde::Serialize) -> Vec<u8> {
-            let mut out = vec![];
-            into_writer(value, &mut out).unwrap();
-            out
-        }
         let new = bytes(&SiteRequest {
             request_id: 1,
             action: sign("x"),

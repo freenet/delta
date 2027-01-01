@@ -405,7 +405,7 @@ pub enum FetchError<E> {
 /// key here": absence, in either generation's wording, or a stored value that
 /// is not a key. Both are stable facts about the predecessor's storage, so they
 /// are answers, not failures to answer.
-fn is_no_usable_signing_key(msg: &str) -> bool {
+pub(super) fn is_no_usable_signing_key(msg: &str) -> bool {
     msg == correlation::ERR_NO_SIGNING_KEY
         || msg == correlation::ERR_NO_SIGNING_KEY_V1_V5
         || msg == correlation::ERR_STORED_KEY_BAD_LEN
@@ -520,7 +520,7 @@ impl<C: DeltaDelegateChannel> PredecessorSecretsIo for DeltaPredecessorIo<'_, C>
                 .await?
             {
                 DelegateResponse::SigningKey(bytes) => {
-                    if !bytes.is_empty() {
+                    if !bytes.is_empty() && bytes != super::old_copies::BLANK_KEY {
                         pairs.push((SECRET_SIGNING_KEY_LEGACY.as_bytes().to_vec(), bytes));
                     }
                 }
@@ -643,7 +643,8 @@ pub fn per_prefix_signing_key(prefix: &str) -> String {
 }
 
 /// The site prefix `key_bytes` ACTUALLY belongs to, derived from its public
-/// half. `None` if the bytes are not a 32-byte Ed25519 seed.
+/// half. `None` if the bytes are not a 32-byte Ed25519 seed, or if the slot was
+/// cleared (see [`super::old_copies`]).
 ///
 /// A site's identity IS its keypair (`prefix = base58(pubkey)[..10]`), so a
 /// signing key carries its own attribution. That is the module's defence
@@ -657,6 +658,9 @@ pub fn per_prefix_signing_key(prefix: &str) -> String {
 /// regardless of which request a reply actually answered.
 pub fn signing_key_prefix(key_bytes: &[u8]) -> Option<String> {
     let arr: [u8; 32] = key_bytes.try_into().ok()?;
+    if arr == super::old_copies::BLANK_KEY {
+        return None;
+    }
     let sk = ed25519_dalek::SigningKey::from_bytes(&arr);
     Some(delta_core::pubkey_to_prefix(&sk.verifying_key()))
 }
@@ -797,6 +801,12 @@ impl core::fmt::Display for WriteError {
     }
 }
 
+/// V11. Once the current delegate has a site list, the live records of earlier
+/// delegates count only from this generation on. It is not simply the newest,
+/// because V12 was current for so short a time that many nodes never had it.
+/// Move it only to a generation that has been current for months.
+pub const LIVE_RECORDS_FROM: u32 = 10;
+
 /// Delta's own import path, as the library's successor writer.
 ///
 /// Every arm is **never-clobber**: it reads the successor's current value first
@@ -858,15 +868,15 @@ impl<'a, C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'a, 
 
     /// Whether LIVE known-sites records from `generation` may be unioned in.
     ///
-    /// Only the NEWEST predecessor's live records are, which preserves the rule
-    /// the shipped sweep encodes in `super::delegate::is_newest_legacy_delegate`
-    /// and its "generation-aware reconciliation" comment. The reason is specific
-    /// and load-bearing:
+    /// Those from [`LIVE_RECORDS_FROM`] on are, and the sweep has the same rule
+    /// ("generation-aware reconciliation" in `super::delegate`). The reason is
+    /// specific and load-bearing:
     ///
-    /// * The newest predecessor is POST-TOMBSTONE (the convention has existed
-    ///   since delegate V3), so a site removed while it was current is recorded
-    ///   there as a TOMBSTONE, never as a live record. Unioning it cannot
-    ///   resurrect a removed site.
+    /// * These predecessors are POST-TOMBSTONE (the convention has existed
+    ///   since delegate V3), so a site removed while one was current is recorded
+    ///   there as a TOMBSTONE, never as a live record. The walk asks the newest
+    ///   first, and the first record of a site wins, so a removal under V12
+    ///   beats V11's live record.
     /// * An OLDER predecessor can hold a FROZEN live record for a site removed
     ///   later, because a pre-tombstone removal deleted the record only from the
     ///   delegate that was current at removal time. Unioning those WOULD
@@ -881,7 +891,7 @@ impl<'a, C: DeltaDelegateChannel, M: MigrationMarkerStore> DeltaSuccessorIo<'a, 
     /// only ever remove.
     fn accepts_site_records_from(&self, generation: u32) -> bool {
         self.newest_generation
-            .is_none_or(|newest| generation == newest)
+            .is_none_or(|newest| generation >= newest.min(LIVE_RECORDS_FROM))
     }
 
     /// Ask the successor for a value, mapping transport failure to [`WriteError`].
@@ -1220,6 +1230,34 @@ pub async fn run_delegate_migration<C: DeltaDelegateChannel, M: MigrationMarkerS
     .await
 }
 
+/// Tells `done` about each predecessor at the moment the walk is through with it.
+/// The walk as a whole takes minutes, because it waits 10 s for every generation
+/// that the node does not have.
+pub struct TellDone<M, F> {
+    pub markers: M,
+    pub done: F,
+}
+
+impl<M: MigrationMarkerStore, F: FnMut(&DelegateKey)> MigrationMarkerStore for TellDone<M, F> {
+    type Error = M::Error;
+
+    fn load(&self, predecessor: &DelegateKey) -> Result<Option<MigrationMarker>, Self::Error> {
+        self.markers.load(predecessor)
+    }
+
+    fn store(
+        &mut self,
+        predecessor: &DelegateKey,
+        marker: MigrationMarker,
+    ) -> Result<(), Self::Error> {
+        self.markers.store(predecessor, marker)?;
+        if matches!(marker, MigrationMarker::Done { .. }) {
+            (self.done)(predecessor);
+        }
+        Ok(())
+    }
+}
+
 /// Whether `report` represents a clean secret-migration pass that may seal
 /// page-load completion (paired with a live post-walk current-delegate ping).
 ///
@@ -1311,19 +1349,24 @@ pub fn delta_delegate_lineage(table: &[([u8; 32], [u8; 32])]) -> Vec<DelegateLin
 /// reply can be matched to a request only by (delegate key, reply shape, and
 /// whatever identity the reply itself carries).
 ///
-/// The migration awaits its own round-trips sequentially, so it never has more
-/// than ONE request outstanding and the registry holds at most one live slot. That
-/// does NOT make kind-matching sound on its own: the shipped sweep in
-/// `super::delegate` runs CONCURRENTLY from the same trigger and sends the
-/// SAME request kinds to the SAME delegates (`fire_legacy_migration`,
+/// Kind-matching alone is NOT sound: the shipped sweep in `super::delegate`
+/// runs CONCURRENTLY from the same trigger and sends the SAME request kinds to
+/// the SAME delegates (`fire_legacy_migration`,
 /// `migrate_per_prefix_signing_key`, `request_site_state_backup`, plus the
 /// stores its response arms issue). Mutual exclusion is not achievable either:
 /// the migration's own replies deliberately FALL THROUGH into those sweep arms
 /// (see `handle_delegate_response`), and the arms respond by sending more
 /// same-kind requests, so sweep traffic during the migration is guaranteed by
-/// design. The registry therefore accepts a reply for the slot only when it is
-/// consistent with the request, and every decision the adapter derives from a
-/// reply that carries no identity of its own is made safe under
+/// design. So EVERY request to a delegate parks a slot, also those whose reply
+/// nothing awaits, and the oldest slot that fits takes a reply. That is right
+/// as long as a delegate answers in order, which the node does. Otherwise one
+/// stray "no signing key" would shift all later answers by one: each request of
+/// `old_copies` would get the answer to the one before it.
+///
+/// A request that gets no reply, or a reply after its timeout, can still cause
+/// such a shift for a while. The registry therefore accepts a reply for a slot
+/// only when it is consistent with the request, and every decision the adapter
+/// derives from a reply that carries no identity of its own is made safe under
 /// mis-correlation at the point of decision (see
 /// [`DeltaSuccessorIo::has_signing_key`] and
 /// [`DeltaPredecessorIo::fetch_secrets`]).
@@ -1357,6 +1400,8 @@ pub mod correlation {
         SitesStored,
         /// `StoreSiteState` → `SiteStateStored`.
         SiteStateStored,
+        /// `SignPage`, `SignPageDeletion` and `SignConfig` → what was signed.
+        Signed,
     }
 
     /// What a pending request will accept as its answer.
@@ -1388,7 +1433,9 @@ pub mod correlation {
                 DelegateRequest::StoreSigningKey { .. } => ReplyKind::KeyStored,
                 DelegateRequest::StoreKnownSites { .. } => ReplyKind::SitesStored,
                 DelegateRequest::StoreSiteState { .. } => ReplyKind::SiteStateStored,
-                _ => return None,
+                DelegateRequest::SignPage { .. }
+                | DelegateRequest::SignPageDeletion { .. }
+                | DelegateRequest::SignConfig { .. } => ReplyKind::Signed,
             };
             let prefix = match request {
                 DelegateRequest::GetSiteState { prefix }
@@ -1432,6 +1479,12 @@ pub mod correlation {
                 (ReplyKind::KeyStored, DelegateResponse::KeyStored) => true,
                 (ReplyKind::SitesStored, DelegateResponse::SitesStored) => true,
                 (ReplyKind::SiteStateStored, DelegateResponse::SiteStateStored) => true,
+                (
+                    ReplyKind::Signed,
+                    DelegateResponse::SignedPage { .. }
+                    | DelegateResponse::SignedDeletion(_)
+                    | DelegateResponse::SignedConfig(_),
+                ) => true,
                 _ => false,
             }
         }
@@ -1449,6 +1502,8 @@ pub mod correlation {
     pub const ERR_STORED_KEY_BAD_LEN: &str = "stored key is not 32 bytes";
     /// The current delegate's `StoreSigningKey` length rejection.
     pub const ERR_STORE_KEY_BAD_LEN: &str = "signing key must be 32 bytes";
+    /// The current delegate's answer when the node did not store something.
+    pub const ERR_NOT_STORED: &str = "the node could not store this";
     /// Prefix of the current delegate's `GetKnownSites` decode failure.
     pub const ERR_KNOWN_SITES_DECODE_PREFIX: &str = "deserialize known sites: ";
     /// Prefix of the current delegate's site-state absence answer; the rest of
@@ -1476,16 +1531,24 @@ pub mod correlation {
             || msg == ERR_STORED_KEY_BAD_LEN
         {
             // The signing-key load path answers GetPublicKey, GetSigningKey
-            // and GetSigningKeyForPrefix (and the Sign* requests, which the
-            // migration never awaits). The V1–V5 wording is narrowed too: a
+            // and GetSigningKeyForPrefix, and the Sign* requests. The V1–V5 wording is narrowed too: a
             // concurrent sweep probe's "no key" from a V3–V5 delegate would
             // otherwise resolve an awaited GetKnownSites/GetSiteState and,
             // since an unanswered export sub-request fails the fetch, turn a
             // healthy predecessor `Unresponsive` for that load.
-            return matches!(kind, ReplyKind::PublicKey | ReplyKind::SigningKey);
+            return matches!(
+                kind,
+                ReplyKind::PublicKey | ReplyKind::SigningKey | ReplyKind::Signed
+            );
         }
         if msg == ERR_STORE_KEY_BAD_LEN {
             return kind == ReplyKind::KeyStored;
+        }
+        if msg == ERR_NOT_STORED {
+            return matches!(
+                kind,
+                ReplyKind::KeyStored | ReplyKind::SitesStored | ReplyKind::SiteStateStored
+            );
         }
         if msg.starts_with(ERR_KNOWN_SITES_DECODE_PREFIX) {
             return kind == ReplyKind::KnownSites;
@@ -1700,7 +1763,7 @@ pub mod correlation {
 /// need an awaitable round-trip. The gap is closed by the
 /// [`correlation`] registry; this module contributes only the browser glue:
 /// the thread-local registry instance, the send, and the reply timeout.
-#[cfg(target_arch = "wasm32")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod wasm_transport {
     use super::correlation::{self, PendingRegistry, Slot};
     use super::*;
@@ -1716,6 +1779,7 @@ pub mod wasm_transport {
 
     thread_local! {
         static REGISTRY: PendingRegistry = const { PendingRegistry::new() };
+        #[cfg(target_arch = "wasm32")]
         /// Page-lifetime in-memory marker fallback used when `localStorage` is
         /// unavailable (such as inside the sandboxed gateway iframe). Shared
         /// across reconnect retries within the same page load so completed
@@ -1735,8 +1799,26 @@ pub mod wasm_transport {
         REGISTRY.with(|registry| registry.offer(responding_key, response))
     }
 
-    /// Whether any migration round-trip is currently awaiting a reply from
-    /// `target`.
+    /// Park a slot for the reply to `request`, which the caller sends at once.
+    pub fn expect(target: &DelegateKey, request: &DelegateRequest) -> Slot {
+        let slot = REGISTRY.with(|registry| registry.register(target, request));
+        let slot = slot.unwrap_or_default();
+        arm_timeout(slot.clone());
+        slot
+    }
+
+    /// Send `request`. All requests to a delegate go through here, or else
+    /// through [`expect`]: see [`correlation`].
+    pub fn send(target: &DelegateKey, request: &DelegateRequest) -> Slot {
+        let slot = expect(target, request);
+        let abort_slot = slot.clone();
+        super::super::delegate::send_to_delegate_key_pub(request, target.clone(), move || {
+            correlation::mark_aborted(&abort_slot)
+        });
+        slot
+    }
+
+    /// Whether any request is currently awaiting a reply from `target`.
     pub fn has_pending_for(target: &DelegateKey) -> bool {
         REGISTRY.with(|registry| registry.has_pending_for(target))
     }
@@ -1776,28 +1858,7 @@ pub mod wasm_transport {
             let generation = self.generation;
             let stale_before_send =
                 !super::super::delegate::secret_migration_generation_is_current(generation);
-            let slot = if stale_before_send {
-                None
-            } else {
-                match REGISTRY.with(|registry| registry.register(target, &request)) {
-                    Some(slot) => {
-                        let abort_slot = slot.clone();
-                        super::super::delegate::send_to_delegate_key_pub(
-                            &request,
-                            target.clone(),
-                            move || correlation::mark_aborted(&abort_slot),
-                        );
-                        arm_timeout(slot.clone());
-                        Some(slot)
-                    }
-                    None => {
-                        // A request the delegate does not understand is never sent.
-                        let slot: Slot = Slot::default();
-                        correlation::mark_timed_out(&slot);
-                        Some(slot)
-                    }
-                }
-            };
+            let slot = (!stale_before_send).then(|| send(target, &request));
             async move {
                 let Some(slot) = slot else {
                     return Err(ChannelDisconnected);
@@ -1818,6 +1879,9 @@ pub mod wasm_transport {
     /// predecessor silence.
     const SUSPEND_DRIFT_ALLOWANCE_MS: f64 = 10_000.0;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn arm_timeout(_: Slot) {}
+
     /// Fire a timer that marks the slot timed-out, so a silent predecessor
     /// resolves as `Ok(None)` (→ `Unresponsive`) instead of hanging the walk.
     ///
@@ -1826,6 +1890,7 @@ pub mod wasm_transport {
     /// mark the slot `aborted` instead of `timed_out` so `WasmChannel` surfaces
     /// `Err(ChannelDisconnected)` (`Unresponsive { error: Some(_) }`) and
     /// refuses to seal the walk.
+    #[cfg(target_arch = "wasm32")]
     fn arm_timeout(slot: Slot) {
         let started_ms = js_sys::Date::now();
         wasm_bindgen_futures::spawn_local(async move {
@@ -1848,9 +1913,11 @@ pub mod wasm_transport {
     /// See [`MigrationMarkerStore`] for why markers cannot live in the delegate
     /// (no generic secret-set request, and adding one would re-key it) and what
     /// the page-lifetime fallback costs in the gateway iframe.
+    #[cfg(target_arch = "wasm32")]
     #[derive(Default)]
     pub struct BrowserMarkers;
 
+    #[cfg(target_arch = "wasm32")]
     impl BrowserMarkers {
         fn storage_key(predecessor: &DelegateKey) -> String {
             format!(
@@ -1860,6 +1927,7 @@ pub mod wasm_transport {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     impl MigrationMarkerStore for BrowserMarkers {
         type Error = core::convert::Infallible;
 
@@ -2086,6 +2154,10 @@ mod tests {
                 "store-key length rejection",
             ),
             (
+                format!("\"{}\"", correlation::ERR_NOT_STORED),
+                "failed store",
+            ),
+            (
                 format!("\"{}{{e}}\"", correlation::ERR_KNOWN_SITES_DECODE_PREFIX),
                 "known-sites decode failure",
             ),
@@ -2127,6 +2199,20 @@ mod tests {
         assert!(registry.offer(&target, &genuine));
         let got = diff::block_on(correlation::ReplyFuture { slot });
         assert!(matches!(got, Some(DelegateResponse::KnownSites(_))));
+    }
+
+    #[test]
+    fn a_failed_store_answers_only_a_store() {
+        let target = diff::delegate_key([0x12; 32]);
+        let failed = DelegateResponse::Error(correlation::ERR_NOT_STORED.into());
+        let answers = |request| {
+            let registry = correlation::PendingRegistry::new();
+            registry.register(&target, &request).unwrap();
+            registry.offer(&target, &failed)
+        };
+        assert!(answers(DelegateRequest::StoreKnownSites { sites: vec![] }));
+        assert!(!answers(DelegateRequest::GetKnownSites));
+        assert!(!answers(DelegateRequest::GetSigningKey));
     }
 
     /// Defect 2, transport half: a `SiteState` reply echoes its prefix, so a
@@ -2253,6 +2339,39 @@ mod tests {
     }
 
     // --- adapter: decisions must be safe under mis-correlation ---
+
+    /// V8 to V12. `LIVE_RECORDS_FROM` is V11.
+    #[test]
+    fn the_site_list_comes_from_v11_if_the_node_never_had_v12() {
+        let holding = |tags: &[u8]| {
+            let mut delegate = diff::DelegateFixture::modern();
+            let records = tags
+                .iter()
+                .map(|t| diff::site(&diff::prefix_of_seed(*t), "s"));
+            delegate.known_sites = records.collect();
+            delegate
+        };
+        let mut v12 = holding(&[4]);
+        v12.reachable = false;
+        let (v10, v11) = (holding(&[1]), holding(&[2, 3]));
+        let mut fixture = diff::Fixture {
+            predecessors: vec![holding(&[]), holding(&[]), v10, v11, v12],
+            successor: diff::DelegateFixture::modern(),
+        };
+        let last = fixture.lineage()[4].generation;
+        assert_eq!(last, LIVE_RECORDS_FROM + 1, "fixture: the last is V12");
+        let sites = |tags: &[u8]| tags.iter().map(|t| diff::prefix_of_seed(*t)).collect();
+        let (landed, _) = diff::run_adoption(&fixture);
+        assert_eq!(landed.live_sites, sites(&[2, 3]));
+
+        // With V12 there, both count, and a removal under V12 stands.
+        fixture.predecessors[4].reachable = true;
+        let removed = KnownSiteRecord::tombstone(diff::prefix_of_seed(3));
+        fixture.predecessors[4].known_sites.push(removed);
+        let (landed, _) = diff::run_adoption(&fixture);
+        assert_eq!(landed.live_sites, sites(&[2, 4]));
+        assert_eq!(landed.tombstoned_sites, sites(&[3]));
+    }
 
     /// The last-write gate in `import_signing_key`, pinned directly: bytes
     /// that do not derive the supplied prefix are refused BEFORE any delegate
@@ -3746,7 +3865,7 @@ mod tests {
                 "{}{}",
                 "correlation::mark_", "aborted(&abort_slot)"
             )),
-            "WasmChannel::request must abort the slot on send failure"
+            "send must abort the slot on send failure"
         );
         let load_fn = wasm_mod
             .split("fn load(")

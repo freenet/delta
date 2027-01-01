@@ -1914,6 +1914,7 @@ mod tests {
         for (file, src, reads) in [
             ("operations.rs", include_str!("operations.rs"), 2),
             ("delegate.rs", include_str!("delegate.rs"), 2),
+            ("old_replies.rs", include_str!("old_replies.rs"), 0),
         ] {
             let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap();
             let found =

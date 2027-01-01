@@ -708,6 +708,67 @@ fn an_unsigned_edit_and_a_choice_survive_a_tab_that_has_not_seen_them() {
     });
 }
 
+fn earlier_delegate_says(reply: DelegateResponse) {
+    let (key, code) = delegate::LEGACY_DELEGATES[11];
+    let mut payload = vec![];
+    ciborium::ser::into_writer(&reply, &mut payload).unwrap();
+    delegate::handle_delegate_response(
+        DelegateKey::new(key, freenet_stdlib::prelude::CodeHash::new(code)),
+        vec![OutboundDelegateMsg::ApplicationMessage(
+            ApplicationMessage::new(payload),
+        )],
+    );
+    play_delegate();
+}
+
+#[test]
+fn only_what_is_signed_is_taken_from_an_earlier_delegate() {
+    in_tab(|| {
+        open(old_site(), SiteRole::Owner);
+        move_it();
+        let new = new_site().to_string();
+        let before = get(&new).unwrap();
+        let (signed, published) = (SIGNED.get(), on_net(&new_site()).unwrap());
+
+        // Edits, a name and a choice without a signature, and a page with one.
+        let mut copy = before.clone();
+        let edit = |id: u64, text: &str| UnsignedPage {
+            id,
+            stamp: u64::MAX / 2,
+            body: PageBody::Live {
+                title: "Title".into(),
+                content: text.into(),
+                order: 0,
+            },
+        };
+        copy.pending.insert(1, edit(1, "not signed"));
+        let mut config = before.signed.clone().unwrap().config.config;
+        config.version += 5;
+        config.name = "Not signed".into();
+        copy.pending_config = Some(config);
+        copy.handled.insert(HIGH, None);
+        let signer = SiteSigner::from_seed(&seed_from_v1(&SECRET)).unwrap();
+        let page = edit(2, "signed");
+        let page = signer.sign_page(page.id, page.stamp, page.body).unwrap();
+        copy.signed.as_mut().unwrap().pages.insert(2, page);
+        let mut state_bytes = vec![];
+        ciborium::ser::into_writer(&copy, &mut state_bytes).unwrap();
+        earlier_delegate_says(DelegateResponse::SiteState {
+            prefix: new.clone(),
+            state_bytes,
+        });
+
+        let after = get(&new).unwrap();
+        assert!(after.pending.is_empty() && after.pending_config.is_none());
+        assert_eq!(after.handled, before.handled);
+        assert_eq!(SIGNED.get(), signed);
+        let now = on_net(&new_site()).unwrap();
+        assert_eq!(text(&now, 1), text(&published, 1));
+        assert_eq!(now.config.config.name, published.config.config.name);
+        assert_eq!(text(&now, 2), "signed");
+    });
+}
+
 #[test]
 fn left_out_pages_can_be_added_in_any_order() {
     in_tab(|| {
