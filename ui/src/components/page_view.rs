@@ -741,7 +741,8 @@ fn slugify_heading(text: &str) -> String {
 ///
 /// A link to a page that does not exist is struck through (see
 /// `broken_link`), or left as written if it has code or HTML in it. Only
-/// `[[id|Display Text]]` is a link even then. A `]]` closes the nearest `[[` before it.
+/// `[[id|Display Text]]` is a link even then. A `]]` closes the nearest `[[`
+/// before it.
 ///
 /// `literal` is the ranges of `content` that are code or HTML, in order and
 /// without overlaps. Brackets in them are ordinary text.
@@ -851,25 +852,21 @@ fn find_brackets(text: &str) -> Option<usize> {
 }
 
 /// Markdown for a `[[...]]` link to a page that does not exist: as written,
-/// with the text between the brackets struck through. That text is escaped,
+/// with the text between the brackets struck through if it is on one line and
+/// has no backtick. That text is escaped,
 /// so none of it is read as markdown. The `~~` go inside the brackets because
 /// there they work whatever is next to the link.
 fn broken_link(link_content: &str) -> String {
     let name = link_content.trim();
     // Markdown could end the paragraph at a line break, leaving the `~~`
-    // visible.
-    if name.is_empty() || link_content.contains(['\n', '\r']) {
+    // visible. Escaping a backtick could turn the text around the link into
+    // code.
+    if name.is_empty() || link_content.contains(['\n', '\r', '`']) {
         return format!("[[{link_content}]]");
     }
     let mut link = String::with_capacity(name.len() + 8);
     link.push_str("[[~~");
     for c in name.chars() {
-        // A backslash would not stop a backtick from closing a code span
-        // that an earlier stray one opens.
-        if c == '`' {
-            link.push_str("&#96;");
-            continue;
-        }
         if c.is_ascii_punctuation() {
             link.push('\\');
         }
@@ -1618,7 +1615,7 @@ mod tests {
                 ("a[[Gone]]b", "<p>a[[<del>Gone</del>]]b</p>"),
                 ("~[[Gone]]", "<p>~[[<del>Gone</del>]]</p>"),
                 // A name that is markdown itself is not read as markdown.
-                ("[[*a* ~b~|`c]]", "<p>[[<del>*a* ~b~|`c</del>]]</p>"),
+                ("[[*a* ~b~|c]]", "<p>[[<del>*a* ~b~|c</del>]]</p>"),
                 ("[[!a\\]]", "<p>[[<del>!a\\</del>]]</p>"),
                 ("[[&amp; <x]]", "<p>[[<del>&amp;amp; &lt;x</del>]]</p>"),
                 (
@@ -1629,8 +1626,9 @@ mod tests {
                 ("[[]] [[ ]]", "<p>[[]] [[ ]]</p>"),
                 ("[[a\nb]]", "<p>[[a\nb]]</p>"),
                 ("[[\n\na]]", "<p>[[</p>\n<p>a]]</p>"),
-                // Backticks in the name do not pair with one before the link.
-                ("` [[``a]]", "<p>` [[<del>``a</del>]]</p>"),
+                // Backticks in the name pair with none outside, as written.
+                ("` [[``a]]", "<p>` [[``a]]</p>"),
+                ("```[[a`]]\n\n*b*", "<p>```[[a`]]</p>\n<p><em>b</em></p>"),
             ] {
                 assert_eq!(page_html(content), expected, "{content:?}");
             }
