@@ -194,7 +194,7 @@ It does **not** verify that a recorded entry is correct, or that the migration a
 
 `legacy_*.toml` carries **our own users'** data across a re-key; it does nothing for a **third party** whose reference to our contract/delegate key is a build-time constant that goes stale silently (a stale key just looks like "this user has nothing stored"). `pointer-records.toml` is the other half: a record at a fixed address naming each artifact's current code hash, signed by Delta's author key, which integrators resolve instead of pinning.
 
-CI's `pointer-freshness` job fails the PR if a pointed-at WASM changed and no new record was signed — so whenever you run `add-migration.sh`, also run `sign-pointer-records.sh`.
+CI's `pointer-freshness` job fails the PR if a pointed-at WASM changed and no new record was signed — so whenever you run `add-migration.sh`, also run `sign-pointer-records.sh`. It also fails a PR that removes a record or re-signs one without raising its version, compared with the commit the PR forked from. After changing a pointer script, run `scripts/tests/check-pointer-freshness-test.sh`.
 
 See `FREENET.md` for the integrator-facing side, including the scope boundary: **a pointer solves addressing only**, and says nothing about whether secrets survived the re-key.
 
